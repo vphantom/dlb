@@ -1,0 +1,9 @@
+// Type-checks the TypeScript of `spi`: `make check-spi`, which extracts the
+// embedded helper to `.spi-helper.ts` and gives the location of the Node types.
+// The options are those of the Pi extensions, because Node runs both as is.
+{
+	"extends": "../pi-extensions/tsconfig.json",
+	"files": ["./.spi-helper.ts", "./pi-contract.ts"],
+	// Replaces the inherited one.
+	"include": []
+}

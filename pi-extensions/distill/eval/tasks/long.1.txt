@@ -1,0 +1,11 @@
+Two jobs.
+
+1. Search the Pi documentation in @PI_DOCS@ and find out:
+   (a) which extension events let a handler return `entries`;
+   (b) what `terminate: true` in a tool result does, and on which condition;
+   (c) how many recent tokens a compaction keeps by default, and the name of that setting;
+   (d) how an extension shows a status in the footer.
+
+2. app/check.sh fails. Find out why with bash commands, and fix the faults with sed: there are two, in different files. When the check passes, append one line that names both fixes to app/CHANGELOG with `cat >>`.
+
+Then report on both jobs.

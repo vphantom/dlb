@@ -1,0 +1,4 @@
+Do not run commands and do not read files. From what you know now:
+
+1. How many recent tokens does a compaction keep by default, and what is the name of that setting?
+2. For each of the two fixes in app/: the file, the exact old value and the exact new value.

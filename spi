@@ -1,0 +1,1752 @@
+#!/bin/bash
+# spi ("safe pi"): run the Pi coding agent inside a bubblewrap sandbox.
+# `spi help` shows the commands.  Install it where Pi cannot write, such as
+# /usr/local/bin, otherwise Pi could edit its own sandbox.
+#
+# Design (the reasons that matter only to the code are at the code):
+# - Only the current directory and Pi's sessions for it are writable.  The rest
+#   of $HOME, /tmp, /var/tmp and /run start empty, and are lost at the end.
+# - Of ~/.pi/agent, only RO_AGENT is visible, read-only: the host's pi would run
+#   what Pi writes there (extensions, commands in settings) without a sandbox.
+#   To log in or change settings, run pi on the host, in an empty directory.
+# - There is no network.  A proxy on the host forwards requests to OpenRouter and
+#   adds the API key, which never enters the sandbox.  It accepts only what Pi
+#   sends, and only the models that MODELS_ALLOW and MODELS_DENY accept.
+# - .pi/ and .agents/ of a project are writable, so that Pi can work on
+#   extensions and skills.  The host's pi asks before it loads them, unless a
+#   decision was saved for the directory or for one above it: "Trust parent
+#   folder" in a project thus includes its clones.  Look at the changes first,
+#   choose only "Trust (this session only)", and never set defaultProjectTrust to
+#   "always".
+# - .git is read-only: the host's git would run hooks and config written there.
+# - The .git/config of the project is hidden, because it can hold credentials
+#   (remote URLs, http.*.extraHeader, credential.*).  Git in the sandbox thus
+#   does not know the remotes, nor the upstream of each branch.
+# - Pi can commit in a clone (`spi new`), a copy of the project in
+#   <project>--<name>.  Its Git directory is in ~/.local/state/spi/clones, and
+#   mounted at .git only in the sandbox.  The host's git never reads it (see
+#   git_sandbox), but fetches from a bundle that git makes in a sandbox.
+# - What the .aiignore at the top of the work tree matches (.gitignore syntax) is
+#   masked at launch: files cannot be opened, directories are empty and
+#   read-only.  History in .git stays readable.  This prevents accidental reads,
+#   but does not stop a model that works against it: a renamed directory or a new
+#   repository can remove a mask at the next launch.  Prefer patterns without a
+#   directory part (`.env`, `*.key`), which match in every directory.
+#
+# Known limits:
+# - No seccomp filter: a bug in the kernel can let a process out of the sandbox.
+# - .git/logs and .git/modules/*/config are readable, and can hold the token of a
+#   remote URL.
+# - All projects share CACHES: Pi in one can change what another builds with.
+# - Pi can spend on the API key (set a limit at OpenRouter), and fill the disk.
+# - Pi can create a repository anywhere in the project, which the host's git obeys
+#   when run there.  spi warns about those that it finds at launch.
+# - Text from a clone (files, commit messages) can hold escape sequences: view it
+#   through `less`, as `git log` does.
+
+set -euo pipefail
+shopt -s inherit_errexit
+
+# Configuration: what a user may want to change.
+
+# Pi can use a model when its name contains an entry of MODELS_ALLOW and none of
+# MODELS_DENY, without regard to case.  Models with built-in web access must stay
+# out, because they can send text of the sandbox to web sites: MODELS_DENY is for
+# those of an allowed family, and for the suffix `:online`.  No spaces in entries.
+MODELS_ALLOW=(anthropic/claude google/gemini openai/gpt qwen/qwen)
+MODELS_DENY=(online search web)
+
+# Environment variables that the sandbox gets.  No secrets: the values are visible
+# in the arguments of bwrap.
+KEEP_ENV=(HOME USER LOGNAME PATH TERM COLORTERM LANG LC_ALL EDITOR VISUAL
+	SSH_TTY RUSTUP_HOME OPAM_SWITCH_PREFIX CAML_LD_LIBRARY_PATH OCAML_TOPLEVEL_PATH)
+
+# Read-only paths in $HOME, if they exist.  When one holds a symlink, add its
+# target too.
+RO_HOME=(.vimrc .vim .opam .node_modules_global)
+
+# Writable directories in $HOME that are kept between runs, in ~/.local/state/spi.
+# The host's tools never use them.
+CACHES=(.cargo .npm)
+
+# Read-only paths in /, if they exist.  Tools with files elsewhere (/nix, /snap,
+# /var/lib/texmf) need them here.  Not all of /, where the user can read much
+# more: other home directories, disks, logs, backups.
+SYSTEM_DIRS=(usr bin sbin lib lib32 lib64 libx32 etc opt)
+
+# Percentage of the processors that the sandbox can use, at least one.
+CPU_PERCENT=75
+
+# Limits of the whole sandbox, each tmpfs included.  They need cgroup version 2
+# (see limit_sandbox).
+SCOPE_MEMORY=50%
+SCOPE_TASKS=1024
+
+# Size of each tmpfs, in percent of the RAM.  Not with a setuid bwrap (see TMPFS).
+TMPFS_PERCENT=10
+
+# Limit on the paths that .aiignore masks: each is a mount, and slows the launch.
+MAX_HIDDEN=1000
+
+# Internals: the code depends on these values.
+
+# Read-only entries of ~/.pi/agent, if they exist.  Not those that can hold
+# credentials: mcp.json, mcp-auth.json, backups of auth.json, npm/ and git/.
+RO_AGENT=(settings.json keybindings.json trust.json models-store.json
+	AGENTS.override.md AGENTS.md CLAUDE.md SYSTEM.md APPEND_SYSTEM.md
+	extensions skills prompts themes bin)
+
+# Stops a fork bomb, also where SCOPE_TASKS has no effect.  It counts all processes
+# and threads of the user, and a desktop session alone can have about 1000.  25%
+# of the O/S default (64K) is sensible.
+MAX_USER_TASKS=16384
+
+# Older versions silently ignore fetch.fsckObjects for a bundle (2.39.5), and
+# safe.bareRepository and --path-format (2.20.1).  Those between are not tried.
+MIN_GIT=2.51.3
+
+# Runs TypeScript without a compiler.
+MIN_NODE=26
+
+# The first version with --disable-userns.
+MIN_BWRAP=0.8.0
+
+CGROUP_CONTROLLERS=/sys/fs/cgroup/user.slice/user-$UID.slice/user@$UID.service/cgroup.controllers
+
+# Port of the bridge to the proxy, in the network namespace of the sandbox.
+PROXY_PORT=18080
+
+HOME=$(realpath "$HOME")
+agent="$HOME/.pi/agent"
+state="$HOME/.local/state/spi"
+keys_dir="$HOME/.config/spi/keys"
+
+usage() {
+	cat <<'EOF'
+Usage:
+  spi [-k <key>] [--] [pi args]             Run Pi in the current directory
+  spi new <name> [<start>]                  Create the clone <project>--<name>
+  spi [-k <key>] in <name> [--] [pi args]   Run Pi in that clone
+  spi fetch [-f] <name>                     Bring the clone's commits into the project
+  spi rm [-f] <name>                        Delete the clone
+  spi ls                                    List the clones and the work that only they hold
+  spi help | -h | --help                    Show this help
+
+spi runs the Pi coding agent in a network-isolated sandbox, where only the
+current directory is writable.  This must be the top of a Git work tree
+(`git init` makes one) that is not inside another one.  Its .git is read-only:
+Pi cannot commit.  The .git/config is hidden: Git does not know the remotes there.
+Of the other files of the host, only the system directories and some tools and
+settings of the home directory are visible, read-only.
+Only OpenRouter API calls are forwarded through a host-side proxy; the real
+API key never enters the sandbox.  The proxy refuses the models that are not in
+a family of MODELS_ALLOW, at the top of the spi script: add a family there to
+use it.
+
+A clone is a copy of the project in the directory <project>--<name>, with a
+repository of its own, in which Pi commits on the branch spi/<name>.  Every
+command but the first is run from the project.
+
+  new    Creates the branch spi/<name> in the project at <start> (default:
+         HEAD) and clones it.  When the branch exists, the clone continues
+         from it.
+  fetch  Updates the project's branch spi/<name> from the clone's.  Merge it
+         as you like, such as with `git merge --squash spi/<name>`.
+  rm     Refuses when the clone holds commits or changes that the project
+         lacks, or while Pi runs in it.  Lists the files that Git ignores,
+         but deletes them.  Moves the clone's Pi sessions to the project's,
+         and keeps the branch spi/<name>.
+
+  -k, --key <name>   Use OpenRouter key from ~/.config/spi/keys/<name>
+                     instead of ~/.pi/agent/auth.json.  The file has the key
+                     on its first line, and must have mode 600.
+  -f, --force        fetch: accept a rewritten history.  rm: delete regardless.
+  --                 Ends spi's own arguments: the rest goes to Pi.
+
+To rebase a clone to an updated origin, from Pi inside the clone:
+  !!git stash  (or)  !!git commit
+  !!git fetch origin
+  !!git rebase [--force] origin/master  (or)  !!git merge origin/master
+EOF
+}
+
+die() {
+	echo "spi: $*" >&2
+	exit 1
+}
+
+warn() {
+	echo "spi: warning: $*" >&2
+}
+
+key_name=''
+
+# --disable-userns needs an explicit --unshare-user, and does not work with a
+# setuid bwrap (see check_userns).
+# --new-session must stay: on older kernels (such as 4.16), only it stops the
+# sandbox from typing into the host's terminal (TIOCSTI).  Without a controlling
+# terminal, Pi gets no SIGWINCH after a resize: runBridge sends it instead.
+# No seccomp filter (--seccomp): no shell tool makes one, and a wrong list of
+# system calls stops tools in ways that are hard to find.
+ISOLATION=(--unshare-user --unshare-all --cap-drop ALL --new-session --die-with-parent)
+
+# The options before the path of each tmpfs.  A setuid bwrap refuses --size: each
+# tmpfs can then take half of the RAM, as /dev always can.
+TMPFS=(--tmpfs)
+
+if [ ! -u "$(command -v bwrap)" ]; then
+	ISOLATION+=(--disable-userns)
+	[[ $(</proc/meminfo) =~ MemTotal:\ +([0-9]+)\ kB ]] || die "cannot read MemTotal in /proc/meminfo"
+	TMPFS=(--size "$((BASH_REMATCH[1] * 1024 * TMPFS_PERCENT / 100))" --tmpfs)
+fi
+
+# Removes what a terminal could obey or show in a misleading way: control
+# characters (Cc), and invisible ones (Cf), such as those that change the
+# direction of text.  Not `tr` or `sed`: when they delete bytes, those that remain
+# can form a new control character.
+strip_controls() {
+	node -e 'process.stdout.write(fs.readFileSync(0, "utf8").replace(/(?![\t\n])[\p{Cc}\p{Cf}]/gu, ""))'
+}
+
+# Stops when $2 is not a valid name for a $1.
+check_name() {
+	[[ $2 =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] ||
+		die "invalid $1 name '$2': letters, digits, '.', '_' and '-' only"
+}
+
+# These two refuse a symlink, also to a file or directory.
+is_real_file() {
+	[ -f "$1" ] && [ ! -L "$1" ]
+}
+
+is_real_dir() {
+	[ -d "$1" ] && [ ! -L "$1" ]
+}
+
+# Succeeds when $1 and $2 are the same path or one contains the other.
+path_overlaps() {
+	case "$1/" in "$2"/*) return 0 ;; esac
+	case "$2/" in "$1"/*) return 0 ;; esac
+	return 1
+}
+
+# The name that Pi gives to the session directory of directory $1, which is not
+# unique.  tests/pi-contract.ts compares it with the installed Pi.
+encode() {
+	local p=${1#/}
+	printf '%s' "--${p//[\/\\:]/-}--"
+}
+
+# The directory of spi for the clone with the canonical path $1.
+clone_state() {
+	local hash
+	hash=$(printf '%s' "$1" | sha256sum)
+	printf '%s' "$state/clones/${hash%% *}"
+}
+
+# Succeeds when $1 is the canonical path of a clone.
+is_clone_dir() {
+	local cs
+	cs=$(clone_state "$1")
+	[ -d "$cs/git" ] && [ -f "$cs/clone" ]
+}
+
+# Succeeds when $1 is the top of a work tree.  Does not run git.  Any .git counts,
+# also a symlink to nothing.
+is_worktree_top() {
+	[ -e "$1/.git" ] || [ -L "$1/.git" ]
+}
+
+# Prints the first directory, from $2 up to /, for which the function $1 succeeds,
+# or nothing.
+find_up() {
+	local d=$2
+	until "$1" "$d"; do
+		[ "$d" != / ] || return 0
+		d=$(dirname "$d")
+	done
+	printf '%s' "$d"
+}
+
+# Stops when the .git of the work tree $1, if any, is not a directory.  The
+# repository is then elsewhere: hidden from the sandbox, or writable when it is
+# inside the project.  `spi new` makes a clone instead of a `git worktree`, because
+# bwrap can then protect the original repository.
+check_git_dir() {
+	[ -z "$1" ] || is_real_dir "$1/.git" ||
+		die "$1/.git is not a directory: spi does not support Git worktrees, submodules or separate Git directories"
+}
+
+# Stops when the work tree $1, if any, is inside another one, from which Pi could
+# have created it: spi would ignore the .aiignore of the outer one, and run the
+# host's git in what Pi wrote.  Cost: this also refuses the repositories of the
+# user there, such as each project below a repository of dot-files in $HOME.  A
+# symlink in the old place works, because spi uses the physical path.
+check_not_nested() {
+	local outer
+	case "$1" in '' | /) return 0 ;; esac
+	outer=$(find_up is_worktree_top "$(dirname "$1")")
+	[ -z "$outer" ] ||
+		die "$1 is inside another Git work tree, $outer: move it out, and put a symlink in its place if necessary"
+}
+
+# The TypeScript helper.  Not a file of its own, because one file is easier to
+# share between hosts.  `make check-spi` extracts it through the SPI_TS markers.
+emit_helper_ts() {
+	cat <<'SPI_TS'
+import fs from "node:fs";
+import http from "node:http";
+import https from "node:https";
+import net from "node:net";
+import path from "node:path";
+
+type Result<T, E> = { ok: true; value: T } | { ok: false; error: E };
+
+// MODELS_ALLOW and MODELS_DENY, in lower case.
+type ModelLists = { allow: readonly string[]; deny: readonly string[] };
+
+const UPSTREAM_HOST = "openrouter.ai";
+const UPSTREAM_ORIGIN = `https://${UPSTREAM_HOST}`;
+
+// The paths for POST, each with the top-level keys that Pi sends there
+// (openai-completions.js and anthropic-messages.js of pi-ai).  Other keys, and the
+// URL of a remote image, could carry data out of the sandbox: `plugins` and
+// `web_search_options` give web access, `models` and `preset` other models.
+// Allowlists, because a blocklist misses the new options of OpenRouter.
+// tests/pi-contract.ts compares them with the installed Pi.
+const POST_BODY_KEYS: ReadonlyMap<string, ReadonlySet<string>> = new Map([
+	[
+		"/api/v1/chat/completions",
+		new Set([
+			"max_completion_tokens",
+			"messages",
+			"model",
+			"prompt_cache_key",
+			"prompt_cache_retention",
+			"reasoning",
+			"store",
+			"stream",
+			"stream_options",
+			"temperature",
+			"tool_choice",
+			"tools",
+		]),
+	],
+	[
+		"/api/v1/messages",
+		new Set([
+			"max_tokens",
+			"messages",
+			"metadata",
+			"model",
+			"output_config",
+			"stream",
+			"system",
+			"temperature",
+			"thinking",
+			"tool_choice",
+			"tools",
+		]),
+	],
+]);
+
+// For both paths.  Not `tools`, which some providers accept in a message.
+const MESSAGE_KEYS: ReadonlySet<string> = new Set([
+	"content",
+	"output_config",
+	"reasoning",
+	"reasoning_content",
+	"reasoning_details",
+	"reasoning_opaque",
+	"reasoning_text",
+	"role",
+	"tool_call_id",
+	"tool_calls",
+]);
+
+const TOOL_RESULT_PART_TYPES: ReadonlySet<string> = new Set(["image", "text"]);
+
+const PART_TYPES: ReadonlySet<string> = new Set([
+	...TOOL_RESULT_PART_TYPES,
+	"image_url",
+	"redacted_thinking",
+	"thinking",
+	"tool_result",
+	"tool_use",
+]);
+
+// The others run on the servers of OpenRouter or of the provider.
+const TOOL_TYPES: ReadonlySet<string> = new Set(["custom", "function"]);
+
+// `vendor/name`, then suffixes such as `:free`.  Not `@preset/`, which can hold
+// any option.  Pi does not send the `openrouter/` of its settings.
+const MODEL = /^~?[a-z0-9-]+\/[a-z0-9._-]+(:[a-z0-9._-]+)*$/i;
+
+const ALLOWED_GET_PATHS = new Set<string>(["/api/v1/models/user"]);
+
+// The request headers that Pi sends, besides those with ALLOWED_HEADER_PREFIX.  A
+// credential in another header, or in the query string, could give the request to
+// another account of OpenRouter, whose owner can read it in the logs.
+const ALLOWED_HEADERS: ReadonlySet<string> = new Set([
+	"accept",
+	"accept-encoding",
+	"accept-language",
+	"anthropic-beta",
+	"anthropic-dangerous-direct-browser-access",
+	"anthropic-version",
+	"content-length",
+	"content-type",
+	"sec-fetch-mode",
+	"user-agent",
+	"x-session-id",
+]);
+
+// From the clients of OpenAI and Anthropic that Pi uses.
+const ALLOWED_HEADER_PREFIX = "x-stainless-";
+
+// Tell Pi from other clients in the reports of OpenRouter.  The values are those
+// of Pi, but not taken from the request: OpenRouter publishes them, so the sandbox
+// could publish a text.
+const APP_HEADERS: Readonly<Record<string, string>> = {
+	"http-referer": "https://pi.dev",
+	"x-openrouter-categories": "cli-agent",
+	"x-openrouter-title": "pi",
+};
+
+// Dropped in both directions, without an error: the hop-by-hop headers, the
+// credentials, and those that the proxy sets itself.
+const DROP_HEADERS: readonly string[] = [
+	...Object.keys(APP_HEADERS),
+	"authorization",
+	"connection",
+	"host",
+	"keep-alive",
+	"proxy-authenticate",
+	"proxy-authorization",
+	"te",
+	"trailer",
+	"transfer-encoding",
+	"upgrade",
+	"x-api-key",
+];
+
+// See runBridge.
+const RESIZE_CHECK_MS = 2000;
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+	return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function parseIntArg(raw: string | undefined, label: string): number {
+	if (raw === undefined || !/^[0-9]+$/.test(raw)) {
+		throw new Error(`Invalid ${label}`);
+	}
+	return Number.parseInt(raw, 10);
+}
+
+function requireArg(raw: string | undefined, label: string): string {
+	if (raw === undefined || raw.length === 0) {
+		throw new Error(`Missing ${label}`);
+	}
+	return raw;
+}
+
+function parseModelList(raw: string | undefined, label: string): readonly string[] {
+	if (raw === undefined) {
+		throw new Error(`Missing ${label}`);
+	}
+	// An empty entry would be a part of each name.
+	return raw.toLowerCase().split(" ").filter((entry) => entry !== "");
+}
+
+function readJsonObject(filePath: string): Record<string, unknown> {
+	if (!fs.existsSync(filePath)) {
+		return {};
+	}
+	const raw = fs.readFileSync(filePath, "utf8");
+	const parsed: unknown = JSON.parse(raw);
+	if (!isRecord(parsed)) {
+		throw new Error(`${filePath}: expected JSON object`);
+	}
+	return parsed;
+}
+
+function extractOpenRouterKey(auth: Record<string, unknown>): string | undefined {
+	const entry = auth["openrouter"];
+	if (!isRecord(entry)) {
+		return undefined;
+	}
+	if (entry["type"] === "api_key" && typeof entry["key"] === "string" && entry["key"].length > 0) {
+		return entry["key"];
+	}
+	return undefined;
+}
+
+// Prints nothing when there is no key.
+function runKey(authPath: string): void {
+	const stored = extractOpenRouterKey(readJsonObject(authPath));
+	// Pi runs `!command`, and replaces `$NAME` and `${NAME}`.  No key of OpenRouter
+	// contains a `$`.
+	if (stored !== undefined && /^!|\$/.test(stored)) {
+		process.stderr.write(
+			"spi: the OpenRouter key is a command or has a variable, which only Pi supports: store the key itself, or pass -k <name>\n",
+		);
+		process.exit(1);
+	}
+	process.stdout.write(stored ?? process.env["OPENROUTER_API_KEY"] ?? "");
+}
+
+// The URL to request from OpenRouter, or undefined when the request is refused.
+// The caller must not send `rawUrl`: `URL.parse` resolves its dot segments and host.
+function allowedTarget(method: string | undefined, rawUrl: string | undefined): URL | undefined {
+	const parsed = URL.parse(rawUrl ?? "", UPSTREAM_ORIGIN);
+	if (parsed?.origin !== UPSTREAM_ORIGIN) {
+		return undefined;
+	}
+	// models.json has one base URL for all models (see mount_agent), to which the
+	// client of the Claude models adds "/v1/messages", and the others only
+	// "/chat/completions".
+	parsed.pathname = parsed.pathname.replace(/^\/api\/v1\/v1\//, "/api/v1/");
+	const allowed =
+		(method === "POST" && POST_BODY_KEYS.has(parsed.pathname)) ||
+		(method === "GET" && ALLOWED_GET_PATHS.has(parsed.pathname));
+	return allowed ? parsed : undefined;
+}
+
+// The *Problem functions return what the proxy refuses in a request, or undefined.
+// The text names it, so that a new field of Pi is easy to find.
+
+function unknownKeyProblem(
+	object: Record<string, unknown>,
+	known: ReadonlySet<string>,
+	label: string,
+): string | undefined {
+	const key = Object.keys(object).find((k) => !known.has(k));
+	return key === undefined ? undefined : `${label} ${JSON.stringify(key)}`;
+}
+
+function partProblem(part: unknown, types: ReadonlySet<string>): string | undefined {
+	if (!isRecord(part)) {
+		return "content part that is not an object";
+	}
+	const type = part["type"];
+	if (typeof type !== "string" || !types.has(type)) {
+		return `content type ${JSON.stringify(type)}`;
+	}
+	switch (type) {
+		case "image_url": {
+			const image = part["image_url"];
+			const url = isRecord(image) ? image["url"] : undefined;
+			return typeof url === "string" && url.startsWith("data:")
+				? undefined
+				: "image_url that is not a data: URL";
+		}
+		case "image": {
+			const source = part["source"];
+			const sourceType = isRecord(source) ? source["type"] : undefined;
+			return sourceType === "base64"
+				? undefined
+				: `image source type ${JSON.stringify(sourceType)}`;
+		}
+		case "tool_result":
+			return contentProblem(part["content"], TOOL_RESULT_PART_TYPES);
+		default:
+			return undefined;
+	}
+}
+
+function contentProblem(content: unknown, types: ReadonlySet<string>): string | undefined {
+	if (content === undefined || content === null || typeof content === "string") {
+		return undefined;
+	}
+	if (!Array.isArray(content)) {
+		return "content that is not a string or an array";
+	}
+	return firstProblem(content, (part) => partProblem(part, types));
+}
+
+function messageProblem(message: unknown): string | undefined {
+	if (!isRecord(message)) {
+		return "message that is not an object";
+	}
+	return (
+		unknownKeyProblem(message, MESSAGE_KEYS, "message key") ??
+		contentProblem(message["content"], PART_TYPES)
+	);
+}
+
+function toolProblem(tool: unknown): string | undefined {
+	if (!isRecord(tool)) {
+		return "tool that is not an object";
+	}
+	const type = tool["type"];
+	return type === undefined || (typeof type === "string" && TOOL_TYPES.has(type))
+		? undefined
+		: `tool type ${JSON.stringify(type)}`;
+}
+
+function firstProblem(
+	items: readonly unknown[],
+	problem: (item: unknown) => string | undefined,
+): string | undefined {
+	for (const item of items) {
+		const found = problem(item);
+		if (found !== undefined) {
+			return found;
+		}
+	}
+	return undefined;
+}
+
+function modelProblem(model: unknown, lists: ModelLists): string | undefined {
+	const label = `model ${JSON.stringify(model)}`;
+	if (typeof model !== "string" || !MODEL.test(model)) {
+		return label;
+	}
+	const name = model.toLowerCase();
+	if (!lists.allow.some((entry) => name.includes(entry))) {
+		return `${label}, which MODELS_ALLOW of spi does not contain`;
+	}
+	const denied = lists.deny.find((entry) => name.includes(entry));
+	return denied === undefined
+		? undefined
+		: `${label}, which MODELS_DENY of spi refuses (${JSON.stringify(denied)})`;
+}
+
+function bodyProblem(
+	body: unknown,
+	keys: ReadonlySet<string>,
+	lists: ModelLists,
+): string | undefined {
+	if (!isRecord(body)) {
+		return "body that is not an object";
+	}
+	const { model, messages, system, tools = [] } = body;
+	if (!Array.isArray(messages)) {
+		return "messages that are not an array";
+	}
+	if (!Array.isArray(tools)) {
+		return "tools that are not an array";
+	}
+	return (
+		modelProblem(model, lists) ??
+		unknownKeyProblem(body, keys, "key") ??
+		contentProblem(system, PART_TYPES) ??
+		firstProblem(messages, messageProblem) ??
+		firstProblem(tools, toolProblem)
+	);
+}
+
+// The body to send in place of `raw`, which OpenRouter could decode in another
+// way, for example when it repeats a key.
+function checkedBody(
+	raw: Buffer,
+	keys: ReadonlySet<string>,
+	lists: ModelLists,
+): Result<string, string> {
+	let body: unknown;
+	let value: string;
+	try {
+		body = JSON.parse(raw.toString("utf8"));
+		value = JSON.stringify(body);
+	} catch {
+		// Not JSON, or larger than a string can be.
+		return { ok: false, error: "body that is not valid JSON" };
+	}
+	const problem = bodyProblem(body, keys, lists);
+	return problem === undefined ? { ok: true, value } : { ok: false, error: problem };
+}
+
+// Without DROP_HEADERS, and without the headers that `Connection` names.  Node
+// gives names in lower case, and joins repeated `Connection` headers.
+function filterHeaders(raw: http.IncomingHttpHeaders): Record<string, string | string[]> {
+	const drop = new Set<string>(DROP_HEADERS);
+	for (const token of (raw["connection"] ?? "").split(",")) {
+		drop.add(token.trim().toLowerCase());
+	}
+	const out: Record<string, string | string[]> = {};
+	for (const [k, v] of Object.entries(raw)) {
+		if (v === undefined || drop.has(k)) {
+			continue;
+		}
+		out[k] = v;
+	}
+	return out;
+}
+
+function queryProblem(target: URL): string | undefined {
+	const known = target.pathname === "/api/v1/messages" && target.search === "?beta=true";
+	return target.search === "" || known ? undefined : `query ${JSON.stringify(target.search)}`;
+}
+
+function headerProblem(headers: Record<string, unknown>): string | undefined {
+	const name = Object.keys(headers).find(
+		(k) => !ALLOWED_HEADERS.has(k) && !k.startsWith(ALLOWED_HEADER_PREFIX),
+	);
+	return name === undefined ? undefined : `header ${JSON.stringify(name)}`;
+}
+
+function sendJsonError(res: http.ServerResponse, status: number, message: string): void {
+	if (res.headersSent) {
+		res.destroy();
+		return;
+	}
+	const body = JSON.stringify({ error: { message } });
+	res.writeHead(status, {
+		"content-type": "application/json",
+		"content-length": String(Buffer.byteLength(body)),
+	});
+	res.end(body);
+}
+
+// Tells the shell, which waits for this line, that the server listens.  Stdout stays
+// open: a socket would get its descriptor, which Node cannot handle.
+function announceReady(): void {
+	fs.writeSync(1, "ready\n");
+}
+
+// Stops when stdin closes (see start_proxy).
+function runProxy(sockPath: string, keyFd: number, lists: ModelLists): void {
+	const apiKey = fs.readFileSync(keyFd, "utf8").trim();
+	fs.closeSync(keyFd);
+	if (apiKey.length === 0) {
+		throw new Error("Empty OpenRouter API key");
+	}
+
+	// Pi does not try again after a 403.
+	function refuse(res: http.ServerResponse, problem: string): void {
+		sendJsonError(res, 403, `blocked by spi OpenRouter proxy: ${problem}`);
+	}
+
+	function forward(
+		req: http.IncomingMessage,
+		res: http.ServerResponse,
+		target: URL,
+		checkedHeaders: Record<string, string | string[]>,
+		rawBody: Buffer,
+	): void {
+		const headers: Record<string, string | string[]> = { ...checkedHeaders, ...APP_HEADERS };
+		headers["authorization"] = `Bearer ${apiKey}`;
+		// Set below, for the body that was checked.
+		delete headers["content-length"];
+
+		let body = "";
+		const postKeys = POST_BODY_KEYS.get(target.pathname);
+		if (postKeys !== undefined) {
+			const checked = checkedBody(rawBody, postKeys, lists);
+			if (!checked.ok) {
+				refuse(res, checked.error);
+				return;
+			}
+			body = checked.value;
+			headers["content-type"] = "application/json";
+			headers["content-length"] = String(Buffer.byteLength(body));
+		}
+
+		const upstreamReq = https.request(
+			{
+				hostname: UPSTREAM_HOST,
+				method: req.method,
+				path: `${target.pathname}${target.search}`,
+				headers,
+			},
+			(upstreamRes) => {
+				res.writeHead(upstreamRes.statusCode ?? 502, filterHeaders(upstreamRes.headers));
+				upstreamRes.on("error", () => {
+					res.destroy();
+				});
+				upstreamRes.pipe(res);
+			},
+		);
+
+		upstreamReq.on("error", (err: NodeJS.ErrnoException) => {
+			const cause = err.code ?? err.message;
+			sendJsonError(res, 502, `upstream OpenRouter request failed: ${cause}`);
+		});
+		// Also after a full response, which can come before the end of the upload.
+		res.on("close", () => upstreamReq.destroy());
+
+		upstreamReq.end(body);
+	}
+
+	const server = http.createServer((req, res) => {
+		const target = allowedTarget(req.method, req.url);
+		if (target === undefined) {
+			req.resume();
+			refuse(res, "method or path");
+			return;
+		}
+		const headers = filterHeaders(req.headers);
+		const problem = queryProblem(target) ?? headerProblem(headers);
+		if (problem !== undefined) {
+			req.resume();
+			refuse(res, problem);
+			return;
+		}
+		const chunks: Buffer[] = [];
+		req.on("data", (chunk: Buffer) => chunks.push(chunk));
+		// Does not come when Pi aborts its upload.
+		req.on("end", () => forward(req, res, target, headers, Buffer.concat(chunks)));
+	});
+
+	function cleanup(exitCode: number): never {
+		try {
+			fs.rmSync(path.dirname(sockPath), { recursive: true, force: true });
+		} catch {
+			// Best-effort cleanup on exit.
+		}
+		process.exit(exitCode);
+	}
+
+	process.stdin.on("close", () => cleanup(0));
+	process.stdin.resume();
+
+	for (const signal of ["SIGHUP", "SIGINT", "SIGTERM"] as const) {
+		process.on(signal, () => cleanup(0));
+	}
+
+	server.on("error", (err) => {
+		process.stderr.write(`spi: proxy: ${err.message}\n`);
+		cleanup(1);
+	});
+	// The directory of the socket has mode 700.
+	server.listen(sockPath, announceReady);
+}
+
+// Also sends SIGWINCH to Pi, which gets none after a resize (see ISOLATION).  Pi is
+// the parent process, because emit_init_sh replaces its shell with Pi.  Node reads
+// the size at each signal, but Pi redraws only when it changed.
+function runBridge(port: number, sockPath: string): void {
+	setInterval(() => process.kill(process.ppid, "SIGWINCH"), RESIZE_CHECK_MS);
+
+	const server = net.createServer((client) => {
+		const upstream = net.createConnection(sockPath);
+		client.pipe(upstream);
+		upstream.pipe(client);
+		// Without a handler, "error" stops the bridge.  "close" always follows it.
+		client.on("error", () => {});
+		upstream.on("error", () => {});
+		client.on("close", () => upstream.destroy());
+		upstream.on("close", () => client.destroy());
+	});
+	server.on("error", (err) => {
+		process.stderr.write(`spi: bridge: ${err.message}\n`);
+		process.exit(1);
+	});
+	server.listen(port, "127.0.0.1", announceReady);
+}
+
+function main(argv: readonly string[]): void {
+	switch (argv[0]) {
+		case "key":
+			runKey(requireArg(argv[1], "authPath"));
+			return;
+		case "proxy":
+			runProxy(requireArg(argv[1], "sockPath"), parseIntArg(argv[2], "keyFd"), {
+				allow: parseModelList(argv[3], "MODELS_ALLOW"),
+				deny: parseModelList(argv[4], "MODELS_DENY"),
+			});
+			return;
+		case "bridge":
+			runBridge(parseIntArg(argv[1], "port"), requireArg(argv[2], "sockPath"));
+			return;
+		default:
+			throw new Error(`Unknown spi helper command: ${argv[0] ?? "(missing)"}`);
+	}
+}
+
+main(process.argv.slice(2));
+SPI_TS
+}
+
+# Prints the API key: that of `-k <name>`, or what the helper file $1 finds in
+# auth.json, then in OPENROUTER_API_KEY.
+resolve_openrouter_key() {
+	local kf perms key
+	if [ -n "$key_name" ]; then
+		check_name key "$key_name"
+		kf="$keys_dir/$key_name"
+		is_real_file "$kf" || die "key file not found: $kf"
+		perms=$(stat -c '%a' "$kf")
+		if (((8#$perms & 8#077) != 0)); then
+			die "$kf is accessible to group or others (mode $perms): run chmod 600 $kf"
+		fi
+		IFS= read -r key <"$kf" || true
+		key=${key%$'\r'}
+		[ -n "$key" ] || die "empty key file: $kf"
+	else
+		key=$(node "$1" key "$agent/auth.json") ||
+			die "cannot read the OpenRouter API key from $agent/auth.json, see the error above"
+		[ -n "$key" ] ||
+			die "no OpenRouter API key found in $agent/auth.json or OPENROUTER_API_KEY (or pass -k <name>)"
+	fi
+	printf '%s' "$key"
+}
+
+# Adds the first mounts of each sandbox to args, a local variable of the caller.
+# The root is an empty tmpfs, which bwrap makes: the caller must add
+# `--remount-ro /` after its last mount.  The mounts below stay as they are.
+mount_base() {
+	local d
+	for d in "${SYSTEM_DIRS[@]}"; do
+		[ -e "/$d" ] || continue
+		if [ -L "/$d" ]; then
+			# /bin, for example, on a host with a merged /usr.
+			args+=(--symlink "$(readlink "/$d")" "/$d")
+		else
+			args+=(--ro-bind "/$d" "/$d")
+		fi
+	done
+	args+=(
+		--dev /dev
+		--proc /proc
+		"${TMPFS[@]}" /tmp
+		# Hides the sockets of the host (D-Bus, ssh-agent, Docker): a read-only
+		# bind does not stop connections.
+		"${TMPFS[@]}" /run
+		"${TMPFS[@]}" "$HOME"
+	)
+}
+
+# Runs git in a sandbox without network and credentials.  Necessary for each
+# repository that Pi can write, because it can name programs that git runs.  Only
+# skip_masked makes the Git directory of a clone writable.
+# Usage: git_sandbox <chdir> <bwrap extra args...> -- <git args...>
+git_sandbox() {
+	local chdir=$1
+	shift
+	local -a args=() bargs=()
+	while [ $# -gt 0 ]; do
+		if [ "$1" = -- ]; then
+			shift
+			break
+		fi
+		bargs+=("$1")
+		shift
+	done
+	mount_base
+	# bwrap applies --clearenv and --setenv in order: the caller's come last.
+	env -i "$(command -v bwrap)" \
+		--clearenv \
+		--setenv PATH "$PATH" \
+		--setenv HOME "$HOME" \
+		--setenv GIT_CONFIG_NOSYSTEM 1 \
+		--setenv GIT_CONFIG_GLOBAL /dev/null \
+		"${args[@]}" \
+		"${bargs[@]}" \
+		--remount-ro / \
+		"${ISOLATION[@]}" \
+		--chdir "$chdir" \
+		-- git -c core.fsmonitor=false "$@"
+}
+
+# Runs git on the clone's Git directory $1, without the files of the clone.
+read_clone_git() {
+	local cgit=$1
+	shift
+	git_sandbox "$cgit" --ro-bind "$cgit" "$cgit" -- --git-dir="$cgit" "$@"
+}
+
+# Sets proj, the top of the current work tree, and pgit, its Git directory.
+project() {
+	local top
+	# Before any git command, which could find a repository that Pi wrote.
+	top=$(find_up is_clone_dir "$(pwd -P)")
+	[ -z "$top" ] || die "$top is a clone: run this from the project"
+	top=$(find_up is_worktree_top "$(pwd -P)")
+	check_git_dir "$top"
+	check_not_nested "$top"
+	proj=$(git rev-parse --show-toplevel 2>/dev/null) ||
+		die "not in a Git work tree: run this from the project"
+	proj=$(realpath "$proj")
+	pgit=$(git rev-parse --path-format=absolute --git-common-dir)
+}
+
+# Sets clone, branch and cstate for the clone named $1 of the project.
+# Two hyphens: with one, the clone `fix` and the subdirectory `fix` of the project
+# would share their sessions (see encode).
+clone_of() {
+	check_name clone "$1"
+	branch="spi/$1"
+	git check-ref-format --branch "$branch" >/dev/null 2>&1 ||
+		die "not a valid branch name: $branch"
+	clone="$proj--$1"
+	cstate=$(clone_state "$clone")
+}
+
+# Stops when $clone does not exist, or is of another project: the clone `b--c` of
+# the project `a` has the same path as the clone `c` of the project `a--b`.
+check_clone() {
+	local origin
+	is_clone_dir "$clone" || die "no clone in $clone: create it with 'spi new'"
+	origin=$(cat "$cstate/origin")
+	[ "$origin" = "$pgit" ] ||
+		die "$clone is a clone of another project, with the repository $origin"
+}
+
+# Sets force, and pos to the other arguments.
+parse_force() {
+	local a
+	force=
+	pos=()
+	for a in "$@"; do
+		case "$a" in
+			-f | --force) force=1 ;;
+			-*) die "unknown option: $a" ;;
+			*) pos+=("$a") ;;
+		esac
+	done
+}
+
+# Stops when program $1 is absent, or older than version $2.
+check_program() {
+	local path v
+	path=$(command -v "$1") || die "$1 $2 or later is required, but it is not installed"
+	v=$("$1" --version || true)
+	[[ $v =~ [0-9]+(\.[0-9]+)* ]] || die "cannot read the version of $path"
+	v=${BASH_REMATCH[0]}
+	printf '%s\n' "$2" "$v" | sort -V -C ||
+		die "$1 $2 or later is required, but $path is $v"
+}
+
+# Not the version of Pi, because `pi --version` takes 0.3 s: tests/spi-test.sh
+# warns about a version that was not tried.
+check_requirements() {
+	check_program git "$MIN_GIT"
+	check_program node "$MIN_NODE"
+	check_program bwrap "$MIN_BWRAP"
+	command -v pi >/dev/null || die "pi is required, but it is not installed"
+}
+
+# Stops when the host's git obeys bare repositories, which warn_nested cannot
+# find.  Cost of `explicit`: the user must give --git-dir for a bare repository.
+# Not a warning, because nobody reads one that comes at each launch.
+check_git_config() {
+	# From /, where no repository adds its configuration.
+	[ "$(git -C / config safe.bareRepository 2>/dev/null || true)" = explicit ] ||
+		die "the host's git can run code that the sandbox wrote.  Run:" \
+			"git config --global safe.bareRepository explicit"
+}
+
+# User namespaces give the sandbox access to more of the kernel.  With a setuid
+# bwrap, only the kernel can refuse them.
+check_userns() {
+	[ -u "$(command -v bwrap)" ] || return 0
+	[ "$(cat /proc/sys/kernel/unprivileged_userns_clone 2>/dev/null)" = 0 ] ||
+		warn "bwrap is setuid and the kernel lets the sandbox create user namespaces." \
+			"On Debian, run: sudo sysctl kernel.unprivileged_userns_clone=0"
+}
+
+warn_nested() {
+	local found
+	found=$(find "$1" -mindepth 2 -name .git -prune -print 2>/dev/null | head -n 5 || true)
+	[ -n "$found" ] || return 0
+	found=$(strip_controls <<<"$found")
+	warn "Git repositories inside $1, which the sandbox may have written." \
+		"Outside the sandbox, do not run git inside them:"$'\n'"$found"
+}
+
+# Lists the refs of the clone's Git directory $1 whose commits the project lacks.
+unfetched() {
+	local refs sha ref n
+	local -A seen=()
+	refs=$(read_clone_git "$1" show-ref --head) || die "cannot read $1"
+	# HEAD last, to name it only when no branch holds its commit.
+	refs=$(
+		grep -v ' HEAD$' <<<"$refs" || true
+		grep ' HEAD$' <<<"$refs" || true
+	)
+	while read -r sha ref; do
+		case "$ref" in
+			'' | refs/remotes/*) continue ;;
+		esac
+		[ -z "${seen[$sha]:-}" ] || continue
+		seen[$sha]=1
+		ref=${ref#refs/heads/}
+		if ! git cat-file -e "$sha^{commit}" 2>/dev/null; then
+			echo "  $ref: not fetched"
+		else
+			# `die`, because `||` in cmd_ls disables `set -e`.
+			n=$(git rev-list --count "$sha" --not --all) || die "cannot count the commits of $ref"
+			[ "$n" -eq 0 ] || echo "  $ref: $n commit(s) on no branch of the project"
+		fi
+	done <<<"$refs"
+}
+
+# `git status` of the clone in directory $1, with the options after $1.  An empty
+# file replaces the configuration, in which Pi can hide changes
+# (status.showUntrackedFiles, a clean filter), and core.excludesFile hides the
+# untracked files that .aiignore matches.  info/exclude and the skip-worktree flag
+# can still hide files, which `spi rm` then deletes without a warning.
+clone_status() {
+	local cgit
+	cgit="$(clone_state "$1")/git"
+	git_sandbox "$1" \
+		--ro-bind "$1" "$1" \
+		--ro-bind "$cgit" "$1/.git" \
+		--ro-bind-data 9 "$1/.git/config" \
+		-- --no-optional-locks status --porcelain "${@:2}" 9</dev/null
+}
+
+# Moves the Pi sessions from directory $1 into directory $2, and adds their number
+# to moved.  Only regular *.jsonl files, because Pi could write a symlink there
+# that leads out of the directory.
+merge_into() {
+	local f t
+	is_real_dir "$1" || return 0
+	[ ! -L "$2" ] || die "refusing to merge into symlink: $2"
+	mkdir -p "$2"
+	for f in "$1"/*.jsonl; do
+		is_real_file "$f" || continue
+		t="$2/${f##*/}"
+		# Not a test before the move: Pi could create a symlink $t between the
+		# two.  The status of `mv -n` differs between versions.
+		mv -nT -- "$f" "$t" || true
+		if [ -e "$f" ]; then
+			warn "kept $f: $t exists or cannot be written"
+		else
+			moved=$((moved + 1))
+		fi
+	done
+	rmdir "$1" 2>/dev/null || warn "kept $1: it holds entries that were not moved"
+}
+
+cmd_new() {
+	{ [ $# -ge 1 ] && [ $# -le 2 ]; } || die "usage: spi new <name> [<start>]"
+	local name=$1 start=${2:-} parent k v created_branch=''
+	project
+	clone_of "$name"
+
+	{ [ ! -e "$clone" ] && [ ! -L "$clone" ]; } || die "$clone exists"
+	{ [ ! -e "$cstate" ] && [ ! -L "$cstate" ]; } ||
+		die "the repository of an earlier clone remains: run 'spi rm $name' first"
+	# The clone has no .git on the host: git would take it for a part of that
+	# repository.
+	parent=$(dirname "$clone")
+	! git -C "$parent" rev-parse --git-dir >/dev/null 2>&1 ||
+		die "$parent is inside a Git repository"
+	# The sandbox hides the other repository.  Not `git clone --dissociate`: a later
+	# `git fetch origin` in the clone would still need it.
+	[ ! -s "$pgit/objects/info/alternates" ] ||
+		die "$proj borrows objects from another repository.  To copy them into it," \
+			"run 'git repack -a -d', then delete $pgit/objects/info/alternates"
+
+	if [ -n "$start" ]; then
+		git rev-parse --verify --quiet --end-of-options "${start}^{commit}" >/dev/null ||
+			die "not a valid commit: $start"
+	fi
+
+	# shellcheck disable=SC2317,SC2329
+	cleanup_new() {
+		[ ! -e "$clone" ] || rm -rf -- "$clone"
+		[ ! -e "$cstate" ] || rm -rf -- "$cstate"
+		[ -z "$created_branch" ] || git branch -D "$branch" >/dev/null 2>&1 || true
+	}
+	trap cleanup_new EXIT
+
+	if git show-ref --verify --quiet "refs/heads/$branch"; then
+		[ -z "$start" ] || die "the branch $branch exists: omit <start> to continue from it"
+		echo "spi: continuing from the existing branch $branch"
+	else
+		[ -n "$start" ] || [ -z "$(git status --porcelain)" ] ||
+			warn "the uncommitted changes of $proj do not follow"
+		git branch --no-track "$branch" "${start:-HEAD}"
+		created_branch=1
+	fi
+
+	# Pi could change the project's objects through hard links.
+	git clone --quiet --no-hardlinks --branch "$branch" "$pgit" "$clone"
+
+	# The sandbox does not see the user's Git configuration.
+	for k in user.name user.email; do
+		v=$(git config "$k" || true)
+		if [ -n "$v" ]; then
+			git -C "$clone" config -- "$k" "$v"
+		else
+			warn "$k is not set: git will refuse to commit in the clone"
+		fi
+	done
+
+	# Otherwise, `git add -A` stops at an untracked file that is masked.
+	git -C "$clone" config core.excludesFile "$clone/.aiignore"
+
+	# The clone has the .aiignore of its commit.
+	[ ! -e "$proj/.aiignore" ] || cmp -s "$proj/.aiignore" "$clone/.aiignore" ||
+		warn "the .aiignore of $proj is not the one of the clone:" \
+			"Pi could read files there that the project hides"
+
+	# Hides the repository from the host's git.  The sandbox mounts it at the empty
+	# .git.
+	mkdir -p "$cstate"
+	mv "$clone/.git" "$cstate/git"
+	mkdir "$clone/.git"
+	printf '%s\n' "$pgit" >"$cstate/origin"
+	printf '%s\n' "$clone" >"$cstate/clone"
+	trap - EXIT
+
+	echo "spi: created $clone on the branch $branch.  Run Pi in it with: spi in $name"
+}
+
+cmd_in() {
+	[ $# -ge 1 ] || die "usage: spi in <name> [--] [pi args]"
+	project
+	clone_of "$1"
+	shift
+	check_clone
+	is_real_dir "$clone" || die "the directory of the clone is missing: $clone"
+	[ "${1:-}" != -- ] || shift
+	cd "$clone"
+	launch "$@"
+}
+
+cmd_fetch() {
+	local force pos old new dirty head bundle
+	parse_force "$@"
+	[ "${#pos[@]}" -eq 1 ] || die "usage: spi fetch [-f | --force] <name>"
+	project
+	clone_of "${pos[0]}"
+	check_clone
+
+	# Fails when HEAD is detached.
+	head=$(read_clone_git "$cstate/git" symbolic-ref --quiet HEAD || true)
+	[ "$head" = "refs/heads/$branch" ] ||
+		warn "the clone is on ${head:-a detached HEAD}: only $branch is fetched"
+
+	bundle=$(mktemp "${TMPDIR:-/tmp}/spi-bundle.XXXXXX")
+	cleanup_bundle() {
+		rm -f -- "$bundle"
+	}
+	trap cleanup_bundle EXIT
+	# TODO: if this is slow on a large repository, add `--not <commit>` to leave out
+	# what the project has.  But Git refuses to make an empty bundle, and the clone
+	# may not have that commit.
+	read_clone_git "$cstate/git" bundle create --quiet - "refs/heads/$branch" >"$bundle" ||
+		die "cannot read the branch $branch of the clone"
+
+	old=$(git rev-parse --quiet --verify "refs/heads/$branch" || true)
+	# Git refuses to rewind the branch without --force, and to update it while it is
+	# checked out.
+	if ! git -c fetch.fsckObjects=true fetch --no-tags ${force:+--force} \
+		"$bundle" "refs/heads/$branch:refs/heads/$branch"; then
+		[ -n "$force" ] ||
+			echo "spi: --force is for a rebase in the clone, and discards the commits that only the project's $branch has" >&2
+		die "nothing was fetched"
+	fi
+	cleanup_bundle
+	trap - EXIT
+	new=$(git rev-parse --verify "refs/heads/$branch")
+	if [ "$new" = "$old" ]; then
+		echo "spi: $branch is up to date"
+	else
+		# strip_controls would leave a part of each colour.
+		[ -z "$old" ] ||
+			git log --oneline --no-decorate --no-color "$old..$new" | strip_controls
+		echo "spi: merge it as you like, such as with: git merge --squash $branch"
+	fi
+
+	if is_real_dir "$clone"; then
+		warn_nested "$clone"
+		dirty=$(clone_status "$clone")
+		[ -z "$dirty" ] ||
+			warn "uncommitted changes remain in $clone:"$'\n'"$dirty"
+	fi
+}
+
+cmd_rm() {
+	local force pos work='' dirty ignored moved=0
+	parse_force "$@"
+	[ "${#pos[@]}" -eq 1 ] || die "usage: spi rm [-f | --force] <name>"
+	project
+	clone_of "${pos[0]}"
+	check_clone
+	[ ! -L "$clone" ] || die "refusing to remove symlink: $clone"
+	[ ! -L "$cstate" ] || die "refusing to remove symlink: $cstate"
+
+	# The proxy holds the shared lock, and stops a moment after Pi.
+	exec 3<"$cstate/clone"
+	flock -w 2 3 || die "Pi still runs in $clone: stop it first"
+
+	if [ -z "$force" ]; then
+		work=$(unfetched "$cstate/git")
+		if [ -d "$clone" ]; then
+			dirty=$(clone_status "$clone" --ignored)
+			ignored=$(grep '^!! ' <<<"$dirty" || true)
+			dirty=$(grep -v '^!! ' <<<"$dirty" || true)
+			# Not a reason to refuse: build output is ignored too.
+			[ -z "$ignored" ] ||
+				warn "'spi rm' also deletes what Git ignores in $clone" \
+					"($(wc -l <<<"$ignored") in total, 10 at most are listed):"$'\n'"$(head -n 10 <<<"$ignored")"
+			[ -z "$dirty" ] || work+=${work:+$'\n'}"  uncommitted changes:"$'\n'"$dirty"
+		fi
+		if [ -n "$work" ]; then
+			[ ! -d "$clone" ] || warn_nested "$clone"
+			die "$clone holds work that the project lacks:"$'\n'"$work"$'\n'"'spi fetch ${pos[0]}' brings only the branch $branch: commit the rest on it, or delete the clone regardless with --force."
+		fi
+	fi
+
+	merge_into "$agent/sessions/$(encode "$clone")" "$agent/sessions/$(encode "$proj")"
+	[ ! -d "$clone" ] || chmod -R u+rwX -- "$clone" 2>/dev/null || true
+	[ ! -d "$cstate" ] || chmod -R u+rwX -- "$cstate" 2>/dev/null || true
+	# $cstate last: `spi rm` needs it to find the clone again.
+	rm -rf -- "$clone" ||
+		die "cannot delete all of $clone: correct the cause, then run 'spi rm --force ${pos[0]}'"
+	rm -rf -- "$cstate"
+	echo "spi: removed $clone.  The branch $branch is kept."
+	[ "$moved" -eq 0 ] ||
+		echo "spi: its Pi sessions are now the project's ($moved moved).  Pi asks where to continue one."
+}
+
+cmd_ls() {
+	[ $# -eq 0 ] || die "usage: spi ls"
+	local cs d origin work dirty name note line
+	project
+	for cs in "$state/clones"/*; do
+		{ [ -d "$cs/git" ] && [ -f "$cs/origin" ] && [ -f "$cs/clone" ]; } || continue
+		origin=$(cat "$cs/origin")
+		d=$(cat "$cs/clone")
+		if [ ! -d "$origin" ]; then
+			warn "the project ${origin%/.git} of the clone $d does not exist." \
+				"If you moved it, spi finds the clone only when you move it back"
+			continue
+		fi
+		[ "$origin" = "$pgit" ] || continue
+		name=${d#"$proj"--}
+		note='' dirty=''
+		# One clone that is not readable must not hide those after it.
+		work=$(unfetched "$cs/git") || {
+			echo "$name: not readable"
+			continue
+		}
+		if [ -d "$d" ]; then
+			dirty=$(clone_status "$d") || {
+				echo "$name: not readable"
+				continue
+			}
+		else
+			note=' (directory missing)'
+		fi
+		line='no unfetched commits'
+		[ -z "$work" ] || line='unfetched commits'
+		[ -z "$dirty" ] || line+=', uncommitted changes'
+		echo "$name$note: $line"
+		[ -z "$work" ] || echo "$work"
+	done
+}
+
+launch() {
+	check_userns
+	warn_nested "$(pwd -P)"
+	sandbox "$@"
+}
+
+# The phases of `sandbox`, in the order of their calls.  The mount_* and mask_*
+# functions add bwrap options to args, a local variable of `sandbox`: a later
+# mount hides an earlier one.
+
+# Stops when directory $1 must not be writable in the sandbox.
+check_exposable() {
+	local dir=$1 p
+	[ "$dir" != / ] || die "refusing to expose / read-write"
+	# Directories below /tmp are accepted.  The user must not start spi in one that
+	# holds sockets, such as /tmp/.X11-unix.
+	[ "$dir" != /tmp ] || die "refusing to expose /tmp read-write"
+	case "$HOME/" in
+		"$dir"/*) die "refusing to expose $dir read-write: it is or contains your home directory" ;;
+	esac
+	for p in "$agent" "$state" "$keys_dir" /run "${CACHES[@]/#/$HOME/}"; do
+		! path_overlaps "$dir" "$p" ||
+			die "refusing to expose $dir read-write: overlaps protected path $p"
+	done
+}
+
+# ~/.pi/agent: the entries of RO_AGENT, the session directory $1, and a
+# models.json, which is generated in directory $2.  In a tmpfs, because Pi creates
+# locks next to the files that it reads.
+mount_agent() {
+	local sessions=$1 models="$2/models.json" p src
+	local -A known=(["sessions"]=1 ["auth.json"]=1 ["models.json"]=1)
+	args+=("${TMPFS[@]}" "$agent")
+	for p in "${RO_AGENT[@]}"; do
+		known[$p]=1
+		[ -e "$agent/$p" ] || continue
+		src=$(realpath -e "$agent/$p")
+		args+=(--ro-bind "$src" "$agent/$p")
+	done
+	for p in "$agent"/* "$agent"/.[!.]* "$agent"/..?*; do
+		[ -e "$p" ] || continue
+		case "$p" in
+			# Of a Pi on the host.
+			*.lock) continue ;;
+		esac
+		[ -n "${known[${p##*/}]:-}" ] || warn "hidden from the sandbox: $p"
+	done
+	[ ! -e "$agent/models.json" ] ||
+		warn "$agent/models.json is ignored: spi supports only OpenRouter, with its own settings"
+
+	# The host's models.json can hold the keys of other providers.
+	printf '{"providers":{"openrouter":{"baseUrl":"http://127.0.0.1:%s/api/v1"}}}\n' \
+		"$PROXY_PORT" >"$models"
+	args+=(
+		--ro-bind "$models" "$agent/models.json"
+		--bind "$sessions" "$sessions"
+	)
+}
+
+# CACHES, the project directory $1, RO_HOME, and a .npmrc, which is generated in
+# directory $2.
+mount_home() {
+	local dir=$1 npmrc="$2/npmrc" c d p
+	for c in "${CACHES[@]}"; do
+		d="$state/${c#.}"
+		mkdir -p "$d"
+		args+=(--bind "$d" "$HOME/$c")
+	done
+
+	# .pi/ in it is not read-only, not only for the work on extensions: Pi ignores
+	# the project's settings when it cannot create .pi/settings.json.lock, and Git
+	# in a clone could not update the files there.
+	args+=(--bind "$dir" "$dir")
+
+	# After the project directory, which can contain them.
+	for p in "${RO_HOME[@]}"; do
+		[ -e "$HOME/$p" ] || continue
+		args+=(--ro-bind "$HOME/$p" "$HOME/$p")
+	done
+
+	# npm finds the global packages through the prefix.  No other setting, because
+	# npm has many names for credentials.
+	if [ -f "$HOME/.npmrc" ]; then
+		grep -E '^[[:space:]]*prefix[[:space:]]*=' "$HOME/.npmrc" >"$npmrc" || true
+		args+=(--ro-bind "$npmrc" "$HOME/.npmrc")
+	fi
+}
+
+# Hides the configuration of the project's Git directory $1 with the empty file
+# $2, which it creates.  Not with /dev/null, which cannot be opened (see
+# mask_ignored): Git would stop.  Without its extensions, Git would read a
+# repository wrongly.  To support them, for example when reftable becomes the
+# default (Git 3.0), copy that section.
+hide_git_config() {
+	local config="$1/config" empty=$2 status=0
+	is_real_file "$config" || die "$config is not a regular file"
+	# From /, where Git finds no other repository.
+	git -C / config --file "$config" --get-regexp '^extensions\.' >/dev/null || status=$?
+	case $status in
+		0) die "$config has an 'extensions' section (reftable, SHA-256, partial clone...), which spi does not support" ;;
+		1) ;;
+		*) die "cannot read $config" ;;
+	esac
+	: >"$empty"
+	args+=(--ro-bind "$empty" "$config")
+}
+
+# The repository of directory $1.  In a clone, $2 is its Git directory and $3 the
+# project's.  Otherwise, both are empty.  Generates a file in directory $4.
+mount_git() {
+	local dir=$1 cgit=$2 origin=$3 empty="$4/git-config"
+	if [ -n "$cgit" ]; then
+		[ -d "$origin" ] ||
+			die "the project's repository is gone: $origin.  If you moved the project, move it back"
+		mkdir -p "$dir/.git"
+		# The `origin` of the clone is the path of the project's repository.
+		args+=(--bind "$cgit" "$dir/.git" --ro-bind "$origin" "$origin")
+		hide_git_config "$origin" "$empty"
+	else
+		args+=(--ro-bind "$dir/.git" "$dir/.git")
+		hide_git_config "$dir/.git" "$empty"
+	fi
+}
+
+# Lists what the .aiignore of directory $1 matches, with a NUL after each path.
+list_ignored() {
+	local dir=$1 cgit=$2 origin=$3
+	local -a mounts=(--ro-bind "$dir" "$dir") repo=()
+	if [ -n "$cgit" ]; then
+		mounts+=(--ro-bind "$origin" "$origin"
+			--setenv GIT_INDEX_FILE "$cgit.no-index")
+		repo=(--git-dir="$origin" --work-tree="$dir")
+	fi
+	git_sandbox "$dir" "${mounts[@]}" -- "${repo[@]}" \
+		ls-files -z -c -o -i --directory --exclude-from="$dir/.aiignore"
+}
+
+# In the clone $1 with the Git directory $2, gives the skip-worktree flag to the
+# tracked files at or below the masked paths, which are the arguments after $2,
+# and removes it from all others.  Without the flag, `git add -A` would commit the
+# deletion of what is in a masked directory, and stop at a masked file.  At each
+# launch, because a merge or a change of .aiignore can add such files.
+skip_masked() {
+	local dir=$1 cgit=$2
+	shift 2
+	local -a clone_git=(git_sandbox "$dir"
+		--ro-bind "$dir" "$dir"
+		--bind "$cgit" "$dir/.git"
+		-- -c core.hooksPath=/dev/null --literal-pathspecs)
+	# ls-files marks files with the flag as S, and others as H.  The remaining marks
+	# are for merge conflicts, which update-index refuses.
+	{
+		"${clone_git[@]}" ls-files -z -t | sed -zn 's/^S //p' |
+			"${clone_git[@]}" update-index -z --no-skip-worktree --stdin &&
+			# Without a path, ls-files would list each file.
+			{ [ $# -eq 0 ] ||
+				"${clone_git[@]}" ls-files -z -t -- "$@" | sed -zn 's/^H //p' |
+				"${clone_git[@]}" update-index -z --skip-worktree --stdin; }
+	} || warn "cannot update which files Git skips in the clone:" \
+		"'git add -A' could commit the deletion of files that .aiignore masks"
+}
+
+# Masks what the .aiignore at the top of directory $1 matches.  Not those below,
+# in which Pi could negate its patterns.  $4 is a temporary file.  Adds the masked
+# paths, relative to $1, to masked, a local variable of `sandbox`.
+mask_ignored() {
+	local dir=$1 cgit=$2 origin=$3 list=$4 ignore f p
+	local -a hidden remount=()
+	ignore="$dir/.aiignore"
+	[ ! -L "$ignore" ] || die "$ignore must not be a symlink"
+	[ -f "$ignore" ] || return 0
+	args+=(--ro-bind "$ignore" "$ignore")
+
+	list_ignored "$dir" "$cgit" "$origin" >"$list" ||
+		die "cannot expand $ignore"
+	mapfile -d '' -t hidden <"$list"
+	[ "${#hidden[@]}" -le "$MAX_HIDDEN" ] ||
+		die "$ignore matches ${#hidden[@]} paths (limit: $MAX_HIDDEN): match whole directories instead"
+
+	for f in "${hidden[@]}"; do
+		p="$dir/${f%/}"
+		if [ -L "$p" ]; then
+			# Mask the target, unless it is outside the project.
+			p=$(realpath -e "$p" 2>/dev/null) || continue
+			case "$p" in
+				"$dir"/*) ;;
+				*) continue ;;
+			esac
+		fi
+		masked+=("${p#"$dir"/}")
+		if [ -d "$p" ]; then
+			args+=("${TMPFS[@]}" "$p")
+			remount+=(--remount-ro "$p")
+		elif [ -e "$p" ]; then
+			# Not --dev-bind: without device access, /dev/null cannot be
+			# opened, so that a masked file does not look empty.
+			args+=(--ro-bind /dev/null "$p")
+		fi
+	done
+
+	# Last, because a mask can be inside a masked directory.
+	args+=("${remount[@]}")
+}
+
+# Starts the proxy from the helper file $1, with the API key $3, and returns once
+# it listens on the socket $2.  Leaves FD 5 open in the shell, a pipe to the stdin
+# of the proxy: when its last copy closes, also after a SIGKILL, the proxy stops
+# and removes the directory of the socket.  Until then, the proxy also holds FD 3,
+# the lock of a clone (see `sandbox`).  The sandbox does not get FD 3, because Pi
+# could release the lock.
+start_proxy() {
+	local fifo ready
+	fifo="$(dirname "$2")/ready"
+	mkfifo -m 0600 "$fifo"
+
+	# A pipe on FD 7 keeps the key off the disk.  The fifo comes first: `read` waits
+	# until it is open, and ends when the proxy stops.
+	exec 5> >(exec node "$1" proxy "$2" 7 "${MODELS_ALLOW[*]}" "${MODELS_DENY[*]}" \
+		>"$fifo" 7< <(printf '%s' "$3"))
+
+	IFS= read -r ready <"$fifo" || ready=''
+	rm -f "$fifo"
+	[ "$ready" = ready ] || die "OpenRouter proxy failed to start"
+}
+
+# The script that starts the bridge in the sandbox on port $1, then replaces itself
+# with the other arguments.  First, it gives the priority of `nice` in `sandbox` to
+# the session that --new-session made (autogroup, see limit_sandbox).
+emit_init_sh() {
+	cat <<'SPI_INIT'
+set -e
+[ ! -w /proc/self/autogroup ] || echo 10 >/proc/self/autogroup ||
+	echo "spi: warning: cannot lower the priority of the session" >&2
+mkfifo -m 0600 /run/spi/ready
+node /run/spi/helper.mts bridge "$1" /run/spi/openrouter.sock >/run/spi/ready &
+IFS= read -r status </run/spi/ready || status=""
+rm -f /run/spi/ready
+[ "$status" = ready ] || { echo "spi: proxy bridge failed to start" >&2; exit 1; }
+shift
+exec "$@"
+SPI_INIT
+}
+
+# Prints the first CPU_PERCENT of the processors in the list $1, such as 0-3,8.
+first_cpus() {
+	local IFS=, range c n
+	local -a ranges cpus=()
+	read -ra ranges <<<"$1"
+	for range in "${ranges[@]}"; do
+		for ((c = ${range%-*}; c <= ${range#*-}; c++)); do
+			cpus+=("$c")
+		done
+	done
+	n=$((${#cpus[@]} * CPU_PERCENT / 100))
+	echo "${cpus[*]:0:n>0?n:1}"
+}
+
+# Limits what the sandbox can take from the host.  Changes this shell, which bwrap
+# then replaces: after start_proxy, because the limits are not for the proxy.  Sets
+# scope, a local variable of `sandbox`, to the command that runs bwrap in a cgroup
+# with limits, or to nothing where the user has no such cgroup.
+limit_sandbox() {
+	local t n controllers=''
+
+	# Without free memory, the kernel stops the sandbox first, which also releases
+	# each tmpfs.  The sandbox can undo this limit and that on the processors, but
+	# only on purpose.
+	echo 1000 >/proc/self/oom_score_adj
+
+	# The soft limit cannot be above the hard one.
+	for t in S H; do
+		n=$(ulimit "-${t}u")
+		if [ "$n" = unlimited ] || [ "$n" -gt "$MAX_USER_TASKS" ]; then
+			ulimit "-${t}u" "$MAX_USER_TASKS"
+		fi
+	done
+
+	# `nice` is not enough: it has no effect between two cgroups with the controller
+	# `cpu`, or between two sessions when the kernel groups the processes of each
+	# (autogroup).  Not CPUQuota of systemd: root must give that controller to the
+	# user, and `nproc` does not see the quota, so a build starts too many jobs.
+	[[ $(</proc/self/status) =~ Cpus_allowed_list:[[:space:]]*([0-9,-]+) ]] ||
+		die "cannot read Cpus_allowed_list in /proc/self/status"
+	taskset -cp "$(first_cpus "${BASH_REMATCH[1]}")" "$BASHPID" >/dev/null
+
+	scope=()
+	[ ! -r "$CGROUP_CONTROLLERS" ] || controllers=" $(<"$CGROUP_CONTROLLERS") "
+	[[ $controllers == *" memory "* && $controllers == *" pids "* ]] || return 0
+	scope=(systemd-run --user --scope --quiet --collect --unit "spi-$$"
+		-p "MemoryMax=$SCOPE_MEMORY" -p "TasksMax=$SCOPE_TASKS")
+	# Later versions of systemd can replace ${...} in the arguments of Pi.  Older
+	# ones do not know the option.
+	[[ $(systemd-run --help) != *--expand-environment* ]] ||
+		scope+=(--expand-environment=no)
+	scope+=(--)
+}
+
+# Replaces the shell with Pi in a sandbox of the current directory.
+sandbox() {
+	local dir top cstate sessions run_dir helper proxy_sock api_key init_sh v
+	local cgit='' origin=''
+	local -a args=() masked=() scope
+
+	dir=$(pwd -P)
+	check_exposable "$dir"
+
+	# Git would not work below the top of a clone.
+	top=$(find_up is_clone_dir "$dir")
+	if [ -n "$top" ]; then
+		[ "$top" = "$dir" ] || die "run spi at the top of the clone: $top"
+		cstate=$(clone_state "$dir")
+		cgit="$cstate/git"
+		origin=$(cat "$cstate/origin")
+		# Tells cmd_rm that Pi runs here (see start_proxy).  Shared, because
+		# several can run.
+		exec 3<"$cstate/clone"
+		flock -s -n 3 || die "'spi rm' is deleting this clone"
+	else
+		# Pi could create a .git here that names a program (core.fsmonitor): the
+		# host's git would run it at the next `git status`, also from a shell
+		# prompt or an editor.
+		[ -e "$dir/.git" ] ||
+			die "$dir has no .git: run spi at the top of a Git work tree ('git init' makes one)"
+		check_git_dir "$dir"
+	fi
+	check_not_nested "$dir"
+
+	# For the socket and the generated files.
+	run_dir=$(mktemp -d "${TMPDIR:-/tmp}/spi-proxy.XXXXXX")
+	cleanup_run_dir() {
+		rm -rf -- "$run_dir"
+	}
+	trap cleanup_run_dir EXIT
+	proxy_sock="$run_dir/openrouter.sock"
+	# Not .ts: Node would then obey a package.json that is in /tmp.
+	helper="$run_dir/helper.mts"
+	emit_helper_ts >"$helper"
+
+	api_key=$(resolve_openrouter_key "$helper")
+
+	# The same name as without spi, so that Pi finds the existing sessions.
+	sessions="$agent/sessions/$(encode "$dir")"
+	mkdir -p "$sessions"
+
+	mount_base
+	# Some compilers and archivers write there.  Before the project directory, which
+	# can be below it.
+	args+=("${TMPFS[@]}" /var/tmp)
+	mount_agent "$sessions" "$run_dir"
+	mount_home "$dir" "$run_dir"
+	mount_git "$dir" "$cgit" "$origin" "$run_dir"
+	mask_ignored "$dir" "$cgit" "$origin" "$run_dir/hidden"
+	[ -z "$cgit" ] || skip_masked "$dir" "$cgit" "${masked[@]}"
+
+	start_proxy "$helper" "$proxy_sock" "$api_key"
+
+	args+=(--clearenv)
+	for v in "${KEEP_ENV[@]}"; do
+		[ ! -v "$v" ] || args+=(--setenv "$v" "${!v}")
+	done
+
+	args+=(
+		--setenv PI_CODING_AGENT_SESSION_DIR "$sessions"
+		--setenv PI_OFFLINE 1
+		--setenv OPENROUTER_API_KEY spi-proxy
+		--dir /run/spi
+		--bind "$proxy_sock" /run/spi/openrouter.sock
+		--ro-bind "$helper" /run/spi/helper.mts
+		--remount-ro /
+		--sync-fd 5
+	)
+	init_sh=$(emit_init_sh)
+	limit_sandbox
+
+	# The exec drops the EXIT trap, also when it fails: the proxy then removes
+	# $run_dir, once FD 5 is closed.
+	# `env -i`, because the sandbox can read the environment of bwrap in
+	# /proc/1/environ.  After systemd-run, which needs the environment.
+	exec nice -n 10 "${scope[@]}" env -i "$(command -v bwrap)" "${args[@]}" \
+		"${ISOLATION[@]}" \
+		--chdir "$dir" \
+		-- /bin/sh -c "$init_sh" spi-init "$PROXY_PORT" pi "$@" 3<&-
+}
+
+while [ $# -gt 0 ]; do
+	case "$1" in
+		-k | --key)
+			[ $# -ge 2 ] || die "option $1 requires an argument"
+			key_name=$2
+			shift 2
+			;;
+		*) break ;;
+	esac
+done
+
+case "${1:-}" in
+	help | -h | --help)
+		usage
+		exit
+		;;
+esac
+
+check_requirements
+check_git_config
+
+case "${1:-}" in
+	new | in | fetch | rm | ls)
+		cmd=$1
+		shift
+		"cmd_$cmd" "$@"
+		;;
+	--)
+		shift
+		launch "$@"
+		;;
+	*) launch "$@" ;;
+esac

@@ -1,0 +1,1 @@
+app/check.sh fails. Find out why with bash commands, and fix the faults with sed: there are two, in different files. When the check passes, append one line that names both fixes to app/CHANGELOG with `cat >>`. Then report what was wrong and what you changed.

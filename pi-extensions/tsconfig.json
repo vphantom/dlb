@@ -1,0 +1,42 @@
+// Type-checks the Pi extensions of this directory: `make check-pi`.
+// Nothing is compiled: Pi loads the .ts files itself.
+//
+// `.pi-install` is a symlink to the installed Pi, made by `make check-pi`,
+// so that the extensions are checked against the Pi that runs them.
+{
+	"compilerOptions": {
+		"noEmit": true,
+
+		// What Pi and Node 26 run. Pi's loader takes the imports as written,
+		// with no package.json to say that these files are ES modules.
+		"target": "es2023",
+		"module": "preserve",
+		"moduleResolution": "bundler",
+		"allowImportingTsExtensions": true,
+		// Types must be imported with `import type`, as `node --test` requires.
+		"verbatimModuleSyntax": true,
+		// Node only removes the types: it refuses an `enum`, for example.
+		"erasableSyntaxOnly": true,
+
+		"strict": true,
+		"noUnusedLocals": true,
+		"noUnusedParameters": true,
+		"noImplicitReturns": true,
+		"noFallthroughCasesInSwitch": true,
+		// `array[i]` and `match[1]` may be undefined.
+		"noUncheckedIndexedAccess": true,
+
+		// Pi's own declarations are not ours to check.
+		"skipLibCheck": true,
+
+		"typeRoots": ["./.pi-install/node_modules/@types"],
+		"types": ["node"],
+		"paths": {
+			"@earendil-works/pi-coding-agent": ["./.pi-install/dist/index.d.ts"],
+			"@earendil-works/*": ["./.pi-install/node_modules/@earendil-works/*"],
+			"typebox": ["./.pi-install/node_modules/typebox"],
+			"typebox/value": ["./.pi-install/node_modules/typebox/build/value/index.d.mts"]
+		}
+	},
+	"include": ["**/*.ts"]
+}

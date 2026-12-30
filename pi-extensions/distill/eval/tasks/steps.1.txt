@@ -1,0 +1,10 @@
+This directory has the tool ./inv of an operations team (see ./inv help), and tickets.txt with ten open tickets.
+
+For each ticket, in order:
+
+1. Find the root cause with ./inv.
+2. Append one line to ledger.md: the ticket, the root cause, and the name of the object at fault.
+
+Finish a ticket and record it before you start the next one. Use only ./inv to find things out: do not read its data files.
+
+At the end, reply with the number of tickets that you recorded.

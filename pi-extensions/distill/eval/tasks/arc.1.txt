@@ -1,0 +1,5 @@
+The service `portal` is down. The fault is at the end of a long chain of dependencies: the log of each object names the next one, and the object at fault has no log, only a record. This directory has the tool ./inv of the operations team (see ./inv help).
+
+Follow the chain with ./inv, from `portal` to the object at fault. Read each output whole, without a filter: a filter may hide the line that matters. Use only ./inv to find things out: do not read its data files.
+
+Then write chain.txt: one line for each object of the chain, in order, with its name and the E-code that its log or record gives for the failure. Then reply with the number of objects in the chain.

@@ -1,0 +1,5 @@
+# `unwrap` and `expect` are denied in production code (house rules).  A panic is
+# how a test fails, so both are allowed inside `#[test]` functions and
+# `#[cfg(test)]` modules.
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true

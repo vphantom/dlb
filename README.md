@@ -1,16 +1,43 @@
 # dlb — Deliberate Code
 
-==intro==
+LLM-based software development assistance with correctness and maintainability at the forefront.  Main goals:
 
-### Status
+- Optimize for correctness of LLM output by avoiding irrelevant content in contexts
+- Reduce token usage without guesswork by having LLMs curate their own contexts
+- Keep focus with distinct director vs developer contexts (subagents)
+- Adversarial reviews: autonomous critiquing by other frontier models (i.e. Claude vs Gemini)
+- Correctness-first workflow: highly-interactive planning sessions, then mostly-autonomous development and review runs
+- Consider generated code as technical debt until thoroughly vetted
 
-==todo==
+## [Pi](https://pi.dev/) (current tool)
 
-See [TODO](TODO.md) for details of what's planned.
+- Utilities:
+  - [x] `spi` — Safe Git handling and bwrap sandbox for Pi
+- Extensions:
+  - [x] `bash-timeout` — Default timeout for bash/powershell
+  - [x] `contributing` — Add CONTRIBUTING, HACKING, DEVELOPMENT to AGENTS loading
+  - [x] `distill` — Remove exploration from context once conclusions are known
+  - [ ] `director` — Director/developer/judge subagent coordination
+  - [ ] `editor` — Edit/write tools adding search elision and context pruning
+  - [ ] `reader` — Read tool adding context pruning and out-of-band evaluation
+  - [x] `readonly` — Toggle bash/edit/powershell/write tools off and on per session
+  - [x] `sequential` — Do not let bash/edit/write tools run in parallel
+  - [x] `static-spinner` — Static `#` "Working" spinner when `$SSH_TTY` is detected
+  - [x] `unknown-commands` — Add `:`/`;` aliases to `/`, don't send typos to LLMs
+- Prompt templates:
+  - [x] `formalize` — Formalize from a brainstorm to a specification
+  - [x] `interview` — Q&A interview to settle design decisions
+  - [x] `master` — Walk through a file section by section until I master it
+- Skills:
 
-### Installation
+## dlb (future replacement)
 
-==todo==
+- Written from scratch in Rust
+- Attempts to be safe by design (Git control, sandboxed command runs)
+- Built-in workflow with more advanced role coordination
+- Interview mode
+- Session runner and multi-user web UI
+- Redmine integration
 
 ## ACKNOWLEDGEMENTS
 
