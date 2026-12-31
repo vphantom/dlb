@@ -7,7 +7,7 @@ Status: nothing is written. No finding below was run.
 Labels:
 
 - A decision is **settled** unless it is marked **proposed** or **open**. Sections 4 and 5 are open.
-- A finding is **Tested**, **Read** or **Assumed**, as in pi-reader.md. Pi is 1.10.0, and paths are relative to its install directory.
+- A finding is **Tested**, **Read** or **Assumed**, as in pi-reader.md. Pi is 1.12.0, and paths are relative to its install directory.
 
 ## 1. Goals
 

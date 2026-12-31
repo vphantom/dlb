@@ -8,7 +8,7 @@ Labels:
 
 - A decision is **settled** unless it is marked **proposed** or **open**. Sections 6 and 7 are open.
 - A finding is one of:
-  - **Tested**: run against Pi 1.10.0 with `openrouter/anthropic/claude-fable-5.2`, thinking level high.
+  - **Tested**: run against Pi 1.12.0 with `openrouter/anthropic/claude-fable-5.2`, thinking level high.
   - **Read**: found in Pi's documentation or source, not run.
   - **Assumed**: believed, not checked.
 

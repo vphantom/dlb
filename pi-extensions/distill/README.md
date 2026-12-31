@@ -191,7 +191,6 @@ Tested with the scan on 18 sessions of this project (504 responses, 376 `bash` c
 
 ## Open
 
-- Open: Opus 5.6 sometimes lets 100KB to 150KB of removable calls accumulate until a reminded by the user. When asked by the user, it said (paraphrased): "About 30 commands had accumulated, so its rule was met earlier and I missed it. Each turn ran only 1-4 commands and conclusions went straight to the ledger file, so no single turn looked like the moment to call it." The *steps* task shows the same with Sonnet 5.6, and three wordings of the guidelines did not change it ("A task of many small steps"). The size note stops it in the *steps* task with Sonnet. Not tested in a real session.
 - Open: the two faults after a distillation, of Gemini and of GPT, did not come back with the message as it is now ("The size note"). That is two and three runs, of one task each. Not tested: which of its sentences does it, and Opus and Haiku after a distillation with this message.
 - Open: with a first size note at 40KB, Opus and Sonnet no longer distill before the answer of a short task (22KB to 24KB stay).
 - Open: Haiku does not follow the size note with text 2: 0 of 3 runs of the *arc* task, and 0 of 2 of the *long* task with text 1.

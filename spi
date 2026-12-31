@@ -92,7 +92,7 @@ MAX_HIDDEN=1000
 
 # Read-only entries of ~/.pi/agent, if they exist.  Not those that can hold
 # credentials: mcp.json, mcp-auth.json, backups of auth.json, npm/ and git/.
-RO_AGENT=(settings.json keybindings.json trust.json models-store.json
+RO_AGENT=(settings.json seats.json keybindings.json trust.json models-store.json
 	AGENTS.override.md AGENTS.md CLAUDE.md SYSTEM.md APPEND_SYSTEM.md
 	extensions skills prompts themes bin)
 

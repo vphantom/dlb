@@ -21,6 +21,7 @@ LLM-based software development assistance with correctness and maintainability a
   - [ ] `editor` — Edit/write tools adding search elision and context pruning
   - [ ] `reader` — Read tool adding context pruning and out-of-band evaluation
   - [x] `readonly` — Toggle bash/edit/powershell/write tools off and on per session
+  - [x] `seats` — Group models with automatic fallback
   - [x] `sequential` — Do not let bash/edit/write tools run in parallel
   - [x] `static-spinner` — Static `#` "Working" spinner when `$SSH_TTY` is detected
   - [x] `unknown-commands` — Add `:`/`;` aliases to `/`, don't send typos to LLMs

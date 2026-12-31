@@ -11,7 +11,7 @@ A Pi extension that lets the session's model run a plan as a *director*: it dele
 Labels:
 
 - A decision is **settled**, **proposed** or **open**.
-- A finding is **Tested**, **Read** or **Assumed**, as in pi-reader.md. Pi is 1.10.0, and paths are relative to its install directory. Tests ran inside `spi`, with `openrouter/anthropic/claude-haiku-5.5`.
+- A finding is **Tested**, **Read** or **Assumed**, as in pi-reader.md. Pi is 1.12.0, and paths are relative to its install directory. Tests ran inside `spi`, with `openrouter/anthropic/claude-haiku-5.5`.
 
 ## 1. Goals
 

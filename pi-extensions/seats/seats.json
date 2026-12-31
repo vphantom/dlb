@@ -1,0 +1,13 @@
+{
+	"default": "developer",
+	"seats": {
+		"developer": {
+			"name": "AI Developer",
+			"models": [ "opus", "neon" ]
+		}
+	},
+	"models": {
+		"opus": { "id": "openrouter/anthropic/claude-opus-5.6:high" },
+		"neon": { "id": "openrouter/google/gemini-4-neon" }
+	}
+}
