@@ -25,11 +25,9 @@ LLM-based software development assistance with correctness and maintainability a
   - [x] `master` — Walk through a file section by section until I master it
 - Skills:
 
-## Immediate TODO
-
-- [ ] Merge `contributing` into `tweaks`
-
 ## dlb (future replacement)
+
+This project is currently on hold while I explore how far I can take Pi via custom extensions.
 
 - Written from scratch in Rust
 - Attempts to be safe by design (Git control, sandboxed command runs)
