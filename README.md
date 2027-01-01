@@ -20,8 +20,7 @@ LLM-based software development assistance with correctness and maintainability a
   - [x] `readonly` — Toggle bash/edit/powershell/write tools off and on per session
   - [ ] `seats` — Model fallbacks, read-only mode, subagents
   - [x] `sequential` — Do not let bash/edit/write tools run in parallel
-  - [x] `static-spinner` — Static `#` "Working" spinner when `$SSH_TTY` is detected
-  - [x] `unknown-commands` — Add `:`/`;` aliases to `/`, don't send typos to LLMs
+  - [x] `tweaks` — Add `:`/`;` aliases to `/`, don't send typos to LLMs, static `#` "Working" spinner when `$SSH_TTY` is detected
 - Prompt templates:
   - [ ] `director` — Run a plan with developer and judge subagents
   - [x] `formalize` — Formalize from a brainstorm to a specification
@@ -33,7 +32,6 @@ LLM-based software development assistance with correctness and maintainability a
 
 - [ ] Merge `readonly` into `seats`
 - [ ] Merge `bash-timeout` and `sequential` into a `seats`, as they will facilitate change detection.
-- [ ] Merge `static-spinner` and `unknown-commands` into a `tweaks`
 
 ## dlb (future replacement)
 
