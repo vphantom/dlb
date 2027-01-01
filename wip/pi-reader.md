@@ -12,6 +12,26 @@ Labels:
   - **Read**: found in Pi's documentation or source, not run.
   - **Assumed**: believed, not checked.
 
+## Pending changes
+
+Proposed: the user has not reviewed them. The spec is on hold (PI_WIP.md, "Direction"). They are applied when the work on it starts again.
+
+| Where | Change |
+|---|---|
+| Section 5, "`read`", the limit on `bash` | The content that the model saw through `bash` leaves the context with a distillation |
+| "Changed files" | It moves to the change detector (PI_WIP.md) |
+| "Pruning", and pi-editor.md, section 1, "Rejected" | New rule, from the user: a full copy of a file prunes the earlier `edit` calls on it. The response of such a call is omitted whole when it holds nothing else, which leaves no stub: the reason given against rewriting arguments no longer holds. Open: the same for a `write` that a later full copy follows, which pi-editor.md now never prunes |
+
+What this spec and pi-editor.md take from pi-distill:
+
+| Piece | In pi-distill | Then used by |
+|---|---|---|
+| A scan of the branch that tells what to remove, without state | `scan.ts` | pi-reader (pruning, `/files`, `/drop`), pi-editor (pruning) |
+| A `turn_end` handler that returns `context_edit` entries | `index.ts` and `deliver.ts` | The same |
+| The findings on `context_edit`, on the cache after an edit, and on what the providers accept | README.md, "What Pi allows" | Section 6, items 3 and 6 |
+
+Open: whether the shared code is a module that each extension imports, or whether the handlers of each extension stay separate. Pi chains the `turn_end` handlers of several extensions, so both work.
+
 ## 1. Goals
 
 1. A higher size limit for whole-file reads than the stock tool has.
@@ -410,7 +430,7 @@ Pi can run nested, in print mode, with an extension loaded from the working dire
 
 ```sh
 CACHE_PROBE_DIR=/tmp/cache-probe pi --no-session \
-  --model openrouter/anthropic/claude-haiku-5.5 -e ./pi-extensions/cache-probe.ts -p \
+  --model openrouter/anthropic/claude-haiku-5.5 -e ./cache-probe.ts -p \
   "Step 1: read DLB_BRAINSTORM.md. Step 2: in a separate turn, call cache_probe. Step 3: reply 'done'."
 ```
 
@@ -423,10 +443,10 @@ CACHE_PROBE_DIR=/tmp/cache-probe pi --no-session \
 
 ## 11. References
 
-- `cache-probe.ts`: the side request, and the comparison of payloads.
-- `docs/extensions.md`: events, `ctx`, custom tools, overriding built-in tools, `pi.sendMessage`, `pi.appendUsage`.
-- `docs/session-format.md`: entries, `context_edit`, how the context is built.
-- `examples/extensions/tool-override.ts`, `built-in-tool-renderer.ts`, `qna.ts`.
-- `dist/core/tools/read.js` and `dist/core/tools/renderers/read.js`: the stock tool and its renderer.
+- `wip/cache-probe.ts`: the side request, and the comparison of payloads.
+- Pi `docs/extensions.md`: events, `ctx`, custom tools, overriding built-in tools, `pi.sendMessage`, `pi.appendUsage`.
+- Pi `docs/session-format.md`: entries, `context_edit`, how the context is built.
+- Pi `examples/extensions/tool-override.ts`, `built-in-tool-renderer.ts`, `qna.ts`.
+- Pi `dist/core/tools/read.js` and `dist/core/tools/renderers/read.js`: the stock tool and its renderer.
 - DLB_BRAINSTORM.md, Q7 and Q14: the dlb notes this comes from.
-- pi-editor.md: the `edit` and `write` overrides, developed after this, which add `write` to the pruning.
+- `wip/pi-editor.md`: the `edit` and `write` overrides, developed after this, which add `write` to the pruning.

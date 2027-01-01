@@ -17,19 +17,23 @@ LLM-based software development assistance with correctness and maintainability a
   - [x] `bash-timeout` — Default timeout for bash/powershell
   - [x] `contributing` — Add CONTRIBUTING, HACKING, DEVELOPMENT to AGENTS loading
   - [x] `distill` — Remove exploration from context once conclusions are known
-  - [ ] `director` — Director/developer/judge subagent coordination
-  - [ ] `editor` — Edit/write tools adding search elision and context pruning
-  - [ ] `reader` — Read tool adding context pruning and out-of-band evaluation
   - [x] `readonly` — Toggle bash/edit/powershell/write tools off and on per session
-  - [x] `seats` — Group models with automatic fallback
+  - [ ] `seats` — Model fallbacks, read-only mode, subagents
   - [x] `sequential` — Do not let bash/edit/write tools run in parallel
   - [x] `static-spinner` — Static `#` "Working" spinner when `$SSH_TTY` is detected
   - [x] `unknown-commands` — Add `:`/`;` aliases to `/`, don't send typos to LLMs
 - Prompt templates:
+  - [ ] `director` — Run a plan with developer and judge subagents
   - [x] `formalize` — Formalize from a brainstorm to a specification
   - [x] `interview` — Q&A interview to settle design decisions
   - [x] `master` — Walk through a file section by section until I master it
 - Skills:
+
+## Immediate TODO
+
+- [ ] Merge `readonly` into `seats`
+- [ ] Merge `bash-timeout` and `sequential` into a `seats`, as they will facilitate change detection.
+- [ ] Merge `static-spinner` and `unknown-commands` into a `tweaks`
 
 ## dlb (future replacement)
 

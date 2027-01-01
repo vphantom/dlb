@@ -126,3 +126,269 @@ Tested with Pi 1.12.0 and the stub, or **Read** in its source. What Pi makes of 
 | `index.ts` | Connects them to Pi |
 | `stub.ts` | The stand-in for OpenRouter |
 | `index.test.ts` | Runs the installed Pi against it |
+
+## Planned: read-only seats and subagents
+
+Nothing of this section is written. It is the specification of the next work, and it replaces `pi-director.md`. The workflow of a director is not part of it: PI_WIP.md, "Director workflow", has it, as a prompt template.
+
+Labels:
+
+- A decision is **settled**, **proposed** or **open**.
+- A finding is **Tested**, **Read** or **Assumed**. Pi is 1.12.0, and paths are relative to its install directory. Tests ran inside `spi`, with `openrouter/anthropic/claude-haiku-5.5`.
+
+### Decisions
+
+| | Status | Decision | Reason |
+|---|---|---|---|
+| P1 | Settled | One extension, `seats`, has the seats, the read-only mode and the subagents | They share `seats.json`. Only one extension then calls `pi.setActiveTools` |
+| P2 | Settled | A subagent is a session with a seat: `pi --model seat/<key>`. A seat has no prompt of its own: the brief stands alone. One text of the extension, in the system prompt of each subagent, tells it who the caller is and how to report | A seat already has the models and the mode. All runs of a subagent then get the same options, which the cache needs ("Sessions of subagents") |
+| P3 | Settled | The extension has no workflow: two tools, and the prompting that goes with them | A director with developers, and a developer that asks a judge, must both be possible |
+| P4 | Settled | A subagent does not get `delegate` and `resume`. The limit is the constant `MAX_DEPTH` | No need for one more level was seen. The constant permits it later |
+| P5 | Settled | Read-only mode adds a `git` tool for some subcommands | A judge needs the diff and the history, and must not run commands |
+| P6 | Settled | `delegate` and `resume` are active in each session that can delegate, when the configuration has a seat | An ordinary session can delegate. A command that activates them later changes the set of tools, which reads nothing from the cache |
+| P7 | Settled | `readonly` is a property of a seat, and `/readonly` changes the mode of the session after the selection | A judge seat is read-only for the user and for a caller, from one line of configuration |
+| P8 | Settled | Each seat has caps on turns and on cost, with defaults. A session applies the caps of its seat to itself, the session of the user also ("Caps") | A model can go into a loop, and in a run without the user nobody presses Esc. Pi has no cap |
+
+Rejected:
+
+| Option | Why not |
+|---|---|
+| A `commit` tool | `bash` does it: `git commit`, in a clone (spi.md). The tool adds a declaration to each session |
+| `/director`, a command that activates the tools, with the rules of the director as their `promptGuidelines` | The rules are a workflow (P3). They go in a prompt template |
+| Role files with a front matter: `model`, `tools`, `max_cost`, and a prompt | `seats.json` has the seats (P2) |
+| A list of tools for each seat | `readonly` is sufficient for the seats that we know: director, developer, judge |
+| A judge with `bash`, and a rule in its prompt | Nothing then prevents that it runs the tests or changes files |
+
+### Configuration
+
+New fields:
+
+```ts
+type SeatsFile = {
+	burst?: number;                  // default 0.5: the part of the caps that a session gets after its first stop
+	seats?: Record<string, {
+		name: string;
+		models: string[];
+		description?: string;        // one line for the model that delegates: what the seat is for
+		readonly?: boolean;          // default false. true: a session starts in read-only mode with this seat
+		max_turns?: number;          // default 100
+		max_cost?: number;           // dollars, default 10
+	}>;
+};
+```
+
+A cap that is absent has its default. Nothing in the configuration removes a cap: a large value does the same.
+
+### Read-only mode
+
+`pi-extensions/readonly.ts` moves into this extension, and its header has the behaviour: `/readonly`, `/ro`, the tools removed and added, the section of the system prompt, the entries in the session. The type of the entries stays `readonly-state`, so that existing sessions keep their mode. Changes:
+
+- Settled (P7): when a seat is selected (`/seat`, the default seat, `--model seat/<key>` for a session that starts empty), the mode is set to the `readonly` of the seat. `/readonly` changes it after that. A session that is resumed gets the mode from its entries, as today.
+- The mode adds the `git` tool to `grep`, `find` and `ls`.
+- Settled: read-only mode goes down to the subagents. A run of a subagent is read-only when its seat is read-only, or when the caller is in read-only mode at the call. `delegate` and `resume` refuse no seat. Reason: a read-only session can then ask any seat for an analysis or a plan, and nothing below a read-only session can change a file.
+  - The rule applies to each run. When the mode of the caller changed since the last run, the subagent gets another set of tools on `resume`, and reads nothing from the cache.
+  - The note in the system prompt of such a subagent says that the caller is read-only. The first line of the result says that the run was read-only because of the caller.
+
+### The `git` tool
+
+```ts
+type Git = { args: string }; // "diff --stat HEAD~3 -- src/"
+
+const SUBCOMMANDS = ["blame", "diff", "grep", "log", "ls-files", "show", "status"];
+```
+
+1. The tool is registered with `defaultActive: false`. Only read-only mode enables it: with `bash`, a session needs no second way to run git.
+2. The extension splits `args` into words as a shell does for quotes and backslashes, with no expansion. Git matches a `*` of a pathspec itself.
+3. It refuses a word that has one of `; | & < > $ ( )` or a backtick outside quotes. The message says that there is no shell. These characters could run nothing (item 6): the refusal is clearer for the model than an error of git.
+4. It refuses a first word that is not in `SUBCOMMANDS`. The global options of git, such as `-c` and `-C`, come before the subcommand, and are thus not possible.
+5. It refuses a word that starts with `--output`. Tested (git 2.51.3): `git diff --output=<file>` and `git log -p --output=<file>` write the file, and git refuses the abbreviations, such as `--out=`.
+   - For `grep`, it also refuses a word that starts with `--op`, and a word that starts with one `-` and has an `O`. Tested (git 2.51.3): `-O<command>`, `-nO<command>`, `--open-files-in-pager=<command>`, `--open=<command>` and `--op=<command>` all run the command, and `--o=` is ambiguous for git. A rule on the word `pager` is thus not sufficient. The rule also refuses `-eFOO`: the pattern must then be a word of its own.
+6. It runs `git --no-pager --no-optional-locks <words>` in the working directory, with `pi.exec`, thus without a shell.
+7. The result is the output, truncated as Pi's tools do (Read: Pi exports `truncateHead`). An exit code other than 0 gives an error result, with stderr.
+
+Settled: the list of `SUBCOMMANDS`. Not in it: the subcommands that can write, such as `branch`, `tag` and `stash`.
+
+Limit: git runs the commands that its configuration names, such as `diff.external` and `core.fsmonitor`. The mode is for conversation, and not for security: `spi` is the sandbox.
+
+### Subagents
+
+```ts
+// The parameters of the two tools.
+type Tools = {
+	// Starts a fresh subagent with a seat, and returns when its run ends.
+	delegate: { seat: string; brief: string };
+	// Continues an earlier subagent of this session, with an answer or a critique.
+	resume: { agent: number; message: string };
+};
+
+// The last message of a subagent starts with "STATUS: " and one of these. LIMIT: "Caps".
+type Status = "DONE" | "QUESTIONS" | "BLOCKED" | "LIMIT";
+
+// A session can delegate when its depth is less than MAX_DEPTH. The session of the user has the depth 0.
+const MAX_DEPTH = 1;
+```
+
+- The tools have `executionMode: "sequential"`: nothing runs in parallel.
+- One tool per action, and no optional parameter, because mixed shapes lead to invalid calls (pi-editor.md, section 2, "Arguments").
+- The description of `delegate` lists the seats: the key, the name, the `description`, and whether the seat is read-only. The brief stands alone, because the subagent knows nothing of the conversation.
+- The extension keeps no state: the sessions of the subagents are files.
+- In a session with a depth above 0, the extension adds a section to the system prompt, as read-only mode does. To be worded. It says: the task comes from another model, which sees only the last message. That message starts with the status. When the brief is not clear or contradicts the code, stop and ask, without a guess.
+
+#### A run
+
+One call of `delegate` or `resume`:
+
+1. The session of the subagent is `<id>` in `<dir>`. `<dir>` is `subagents/` under the session directory of the caller. `<id>` is the session ID of the caller and a number, which is how the caller knows a subagent. `delegate` counts the number from the files present. `resume` gets it as `agent`, and reads the seat from the last `model_change` entry of the session file.
+2. The child starts in the working directory of the caller: `pi --mode json -p --session-dir <dir> --session-id <id> --model seat/<key> <message>`. Its environment has the depth of the caller plus 1, and tells whether the caller is in read-only mode. The default seat does not apply to it, because of `--model`.
+3. The extension reads the events of the child until `agent_settled`. After a filter, the run continues in the same process: the caller gets the stopped response and an `agent_end`, then the continuation and another `agent_end`, then one `agent_settled`.
+4. From the events, the extension keeps the last assistant text, adds up the usage, and shows one status line: the seat, the turns, the cost and the latest tool call.
+5. Esc stops the child with SIGTERM. Its session stays, and can be continued.
+6. When filters leave no model, the child exits with the code 1 and has the error on stderr. When its last response is one that Pi takes for a success, the code is 0: the extension must also look for `No model is left for the seat` on stderr ("Limits").
+7. When the run ends, the usage is recorded with `pi.appendUsage`.
+8. The tool returns the result below.
+
+A run needs `retry.maxRetries` of 5 or more in Pi's settings: with fewer, it ends before the errors ban a model ("Bans").
+
+#### The result
+
+In this order:
+
+1. A line with the number of the subagent, its seat and the model that answered, the turns and the cost of the run, and the size of the context of the subagent. The size tells the caller when a fresh subagent is the better choice.
+2. How the run ended when it did not end normally: an abort, an error, no model left, a cap. It says whether the session can be continued. For a cap: which one, the counts, and the turns and the cost that a `resume` permits.
+3. For a run that is not read-only: the summary line of `git diff --stat HEAD` and the untracked files.
+4. The last message of the subagent, in full, capped at 50KB. A message without a status is returned as it is. The extension shows the status in its display and does not act on it.
+
+The caller keeps nothing else of a subagent. What it reads to review the work is its own choice, and is where its tokens go.
+
+### Caps
+
+Settled (P8).
+
+A session counts from its branch, with no other state:
+
+- Turns: its responses.
+- Cost: the cost of its responses. The runs of its subagents do not count: each subagent has its own caps.
+- The count starts at the last reset entry, or at the start of the session.
+
+The caps are those of the seat that the session has. A session without a seat has none. Below, `cap` is `max_turns` or `max_cost`, and a count is "at" a cap when it is equal or more.
+
+| Count when the run starts | The run stops when a count is at | After the stop |
+|---|---|---|
+| Below both caps | `cap` | The next run continues |
+| At a cap | `cap * (1 + burst)` | The session waits for the user. The next run is refused, until a reset |
+| At `cap * (1 + burst)` | At once | |
+
+A stop:
+
+1. At the end of the turn, the extension sends a steering message (Read: `pi.sendMessage` with `deliverAs: "steer"` is delivered before the next request). To be worded. It says: a limit of this session is reached. Stop now. Report what is done, what is left, and how near the goal is, in a last message that starts with `STATUS: LIMIT`.
+2. After `GRACE_TURNS` more turns, 2, the extension ends the run (Read: `ctx.abort()`).
+
+Who lets the session continue:
+
+| Session | After the first stop | After the second stop |
+|---|---|---|
+| A subagent | The caller, with `resume`. It decides from the report, the work tree and the counts in the result | The user only. The result of `resume` says so, and ends the run of the caller (Read: `terminate: true` in the result of a tool, `docs/extensions.md`, "Early termination"). The user then resets, or tells the caller to use a fresh subagent. A later `resume` without a reset is refused, and does not end the run |
+| The session of the user | The user, with the next prompt | The user, with `/budget reset` |
+
+The run of the caller ends at the second stop because the caller must not go around the cap: a fresh subagent on the same task is the decision of the user. After the first stop, the caller can choose a fresh subagent, which is sometimes correct.
+
+`/budget` shows the counts and the caps. `/budget reset` gives the full caps again to the session and to all its subagents. A model cannot run a command.
+
+1. The command records a reset entry in the session.
+2. `resume` finds the last result of that subagent on the branch of the caller. When a reset entry comes after it, the child gets the order to reset in its environment, and records a reset entry of its own.
+3. The subagents of that child are reset in the same way, when it resumes them.
+
+Limits:
+
+- A caller in a loop of `delegate` calls spends its turns, and not its cost: 100 turns can start 100 subagents. The spending limit of the API key is the last stop.
+- A model without a price in Pi has a cost of 0: only `max_turns` then applies.
+
+Settled: the defaults are 100 turns, 10 dollars and a `burst` of 0.5, and the user sets the caps of each seat in the configuration. Tested, on the 28 sessions of this project, all with the user: the most turns in a session is 82 (median 30), and the most after one prompt is 34. The cost of a turn has a median of 0.14 dollars and a maximum of 0.36, so the cost cap stops a frontier model first, after 30 to 70 turns. The turn cap is for a model with a low price. 6 sessions cost more than 10 dollars, and 1 more than 15.
+
+### Findings
+
+#### Pi's example extension
+
+`examples/extensions/subagent/` (`README.md`, `index.ts`, `agents.ts`), 1,258 lines. This extension must stay much smaller.
+
+- Read: a subagent is a child process, `pi --mode json -p --no-session`, with `--model`, `--thinking`, `--tools` and `--append-system-prompt` (`index.ts`, `runSingleAgent`, `getPiInvocation`). It cannot be resumed.
+- Read: the events of the child arrive as JSON lines on its stdout. The `message_end` events carry the messages, and the usage of each response (`docs/json.md`).
+- Read: the calling model gets the last assistant text only, capped at 50KB.
+- Read: Esc aborts the `signal` of the tool, and the example then sends SIGTERM to the child.
+- Read: most of the code serves the parallel and chain modes, and the display.
+
+#### Sessions of subagents
+
+- Tested: `--session-id <id>` works with `-p --mode json`. The first run creates the session, with a warning on stderr, and a later run with the same ID continues it.
+- Tested: the options of a later run, against those of the first:
+
+  | Later run | Effect |
+  |---|---|
+  | The same options | The whole context is read from the cache (11,878 tokens read, 18 written) |
+  | Without `--model` and `--tools` | The session keeps its own |
+  | Without `--append-system-prompt` | The appended text is lost |
+  | With another `--tools` | Nothing is read from the cache |
+
+- Tested: the session file of a session with a seat has a `model_change` entry with the provider `seat` and the key of the seat as `modelId`, as `index.ts` already reads from its own session.
+- Tested: `--session-dir` accepts a subdirectory of the directory that `spi` gives Pi for its sessions, which is writable. Read: `--continue` and the session picker do not look into subdirectories (`findMostRecentSession` and `listSessionsFromDir` in `dist/core/session-manager.js`), so the sessions of subagents stay out of the user's way.
+- Tested: a child killed with SIGTERM while its `bash` tool was running leaves a session that continues normally, from the cache.
+- Tested: a child started from inside `spi` runs inside the sandbox and loads the user's extensions. Starting it takes under 2 seconds.
+- Read: `pi --session <path>` opens a session file in the terminal UI. The user can read what a subagent did, or take it over.
+
+#### Tools and commands
+
+- Read: the tool calls of one response run concurrently, unless the tool sets `executionMode: "sequential"` (`docs/extensions.md`, "Custom Tools").
+- Read: a tool registered with `defaultActive: false` is not declared to the model until `pi.setActiveTools()` names it. Its `promptGuidelines` are in the system prompt only while it is active. Pi records tool changes in the session.
+- Read: `pi.appendUsage({kind: "subagent", provider, model, usage, note})` adds usage to the totals of the session without touching the context.
+- Read: `pi.exec(command, args, {signal, timeout, cwd})` runs a command without a shell.
+- Read: Pi has no option that caps the cost or the turns of a run.
+
+#### The cache of the caller
+
+- Read: Pi keeps a prompt cache warm while a run is active, and for up to 30 minutes after it (`cacheWarming`, default `idle`, `docs/settings.md`), but only for a model that declares the lifetime of its cache (`promptCache`, `docs/models.md`, "Prompt Cache Lifetimes").
+- Tested: none of the models in `~/.pi/agent/models-store.json` declares one. Without a `modelOverrides` entry such as `"promptCache": {"short": 300}` for the model of the caller, its cache expires while a subagent runs for more than 5 minutes, and its next request pays for its whole context.
+- Assumed: warming goes on while a tool runs, which is where the caller waits.
+
+### Open
+
+- Protected paths, which add `protect` to `delegate`: after this work, with the change detector (PI_WIP.md, "Change detector and protected paths").
+
+### To verify during development
+
+1. Read-only mode in a child with `-p`: the tools set at `session_start` apply to the first request. On each `resume`, the mode is that of the seat or of the caller, also when the entries of the session say the opposite.
+2. A child that starts with `--model seat/<key>` records the `model_change` entry. On `resume` with the same `--model`, the bans of its branch apply.
+3. A seat of `.pi/seats.json` as `--model seat/<key>` in a child: the seat is registered only at `session_start` ("Limits").
+4. A run stopped by Esc, then `resume`: the subagent continues, and the caller is told what happened.
+5. Two `delegate` calls in one response run one after the other.
+6. GPT and Gemini as subagents: the events, the status line, and the cache on `resume`.
+7. A `resume` after the cache of the subagent expired: its cost, against a fresh subagent with the critique.
+8. Cache warming while `delegate` runs, once the model declares `promptCache`: the first request of the caller after a 20-minute run reads from the cache.
+9. The description of `delegate` when the seats of a project are known only at `session_start`.
+10. A stop at a cap in print mode: the steering message at the end of a turn, then `ctx.abort()`. The caller must get the last message and `agent_settled`, and must know which of the two stops it was.
+11. How a session refuses a run at once, in print mode and for a prompt of the user (Read: an `input` handler can handle the input), and what the caller then sees.
+12. `terminate: true` in the result of `resume`: the caller gets no request after it. Pi applies it only when each result of the response has it.
+
+### Left to write during development
+
+- The section of the system prompt of a subagent.
+- The descriptions of the three tools and of their parameters, and the messages of the refusals of `git`.
+- The first line of a result, and the texts for a run that was stopped.
+- The steering message of a stop at a cap.
+
+### Later, maybe
+
+- The cost of the subagents in the cost of the caller: the cap of a director then limits a night. Not now: a director with 12 steps of 10 dollars would need a cap of 150 dollars.
+
+- `check`: a parameter of `delegate` and `resume`, a shell command such as `make check-pi`, that the extension runs after the run. The result then has its exit code and, on failure, the start and the end of its output. Not in the first version: the caller runs the command with `bash` (P3). Reason to add it: models over-report success (DLB_BRAINSTORM.md, Q16), and this is the one fact about the work that costs the caller no request.
+- Calls in parallel to read-only seats: they change nothing.
+- Files in the first message of a subagent: `delegate` takes a list of paths, whole or with line ranges, and includes their content. The subagent then starts without a round of `read` calls.
+
+### Order of work
+
+1. Read-only mode moves here, with `readonly` and `description` in the configuration. `pi-extensions/readonly.ts` is removed.
+2. `delegate` and `resume`: the child, its events, the last message, Esc, the session files, the depth, the section of the system prompt.
+3. The result: the usage and `pi.appendUsage`, the work tree, the status line.
+4. The caps, and `/budget`.
+5. The `git` tool.
+
+Tests are as for the fallback: `index.test.ts` runs the installed Pi in print mode against `stub.ts`. Haiku is sufficient for the mechanics with a real model.

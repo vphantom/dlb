@@ -3,6 +3,7 @@
 .aider*
 .git-old
 .tags
+old
 pi-extensions/.pi-install
 tags
 tests/.spi-helper.ts

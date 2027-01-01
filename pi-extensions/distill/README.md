@@ -44,7 +44,7 @@ All are settled, but for the last two, which are proposed: they are built, and "
 |---|---|
 | An automatic distillation: when the run ends, or above a size | A run may end on a question to the user, half-way. A removal that nobody asked for is where a bad surprise may be |
 | The calls stay, and only their results are replaced | The model trusts its notes then too, but this removes 38% of the bytes instead of 56%. The difference is mostly thinking. It is the fallback, if a model does not trust the message |
-| A subagent for exploration ("scout") | It starts without the context, so the brief must carry the goals, and its report is filtered by a model that does not know them. The main model must decide before it explores, which is when it knows least |
+| A subagent for exploration ("scout") | It starts without the context, so the brief must carry the goals, and its report is filtered by a model that does not know them. The main model must decide before it explores, which is when it knows least. This holds for open exploration. It does not hold for a step that has a brief, which is what `delegate` of seats is for |
 | A question to the model on the output of each command | Commands come in sequences, where each output decides the next command. A request for each one costs more than the sequence, and the conclusion exists only at the end |
 | Checkpoints set by the model or the user (`/checkpoint`) | A distillation of the whole branch needs none |
 | IDs, or a list of the calls to remove, in the arguments | The rule goes by the name of the tool, which the model sees on each call. IDs cost output, and make a judgement call of a fixed rule |
@@ -78,7 +78,7 @@ C is the context, R what is removed, T what stays after the first removed entry 
 
 ## What Pi allows
 
-pi-reader.md, section 2, "Editing earlier context", has the facts on `context_edit`. In addition:
+wip/pi-reader.md, section 2, "Editing earlier context", has the facts on `context_edit`. In addition:
 
 - Tested: `turn_end` may return a `context_edit` with `replacement: null` for a response with tool calls and for each of its results. The next request carries neither. Anthropic (thinking blocks of the responses that stay), OpenAI and Google (thought signatures) accept such a context.
 - Tested: the request after a distillation reads from the cache up to the first removed entry.

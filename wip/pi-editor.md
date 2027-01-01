@@ -9,6 +9,15 @@ Labels:
 - A decision is **settled** unless it is marked **proposed** or **open**. Sections 4 and 5 are open.
 - A finding is **Tested**, **Read** or **Assumed**, as in pi-reader.md. Pi is 1.12.0, and paths are relative to its install directory.
 
+## Pending changes
+
+Proposed: the user has not reviewed them. The spec is on hold (PI_WIP.md, "Direction"). They are applied when the work on it starts again.
+
+| Where | Change |
+|---|---|
+| "`edit`: the result" | A call with refused edits has `isError`, and part of it is in the file. pi-distill must then keep it: its rule for a failed `edit` reads `details.outcomes` |
+| Section 1, "Rejected", and "Pruning" | The rule on full copies: pi-reader.md, "Pending changes" |
+
 ## 1. Goals
 
 1. Elision in `edit`: a long range is replaced without being quoted.

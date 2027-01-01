@@ -132,7 +132,7 @@ I had planned a way to generate this output with a command (part of which would 
 
 These are my personal discoveries while getting settled in Pi until dlb becomes available.  Pi is starting to look viable, with our bwrap wrapper and some extensions.  **+++** indicates a point where Pi beats expectations and challenges the need for dlb.  **---** incidates a point where Pi could probably not catch up even with an extension.
 
-I went through `pi-director.md` section 9 "Against dlb's milestone 2" to further these thoughts.
+I went through director/seats notes "Against dlb's milestone 2" to further these thoughts.
 
 ### Sessions
 
@@ -152,7 +152,7 @@ Ideally, we would have a list of models and we'd use the top one not yet blackli
 
 ### Workflow
 
-While dlb has a state machine, `pi-director.md` relies more on the model to perform state changes.  It might be doable, but it's less deterministic.
+While dlb has a state machine, Pi relies more on the model to perform state changes.  It might be doable, but it's less deterministic.
 
 ### Sandboxing
 
