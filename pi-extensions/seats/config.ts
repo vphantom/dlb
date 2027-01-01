@@ -11,7 +11,12 @@ export type Level = (typeof LEVELS)[number];
 
 export type ModelRef = { provider: string; id: string; level: Level };
 
-export type Seat = { name: string; aliases: readonly string[] };
+export type Seat = {
+	name: string;
+	aliases: readonly string[];
+	description: string | undefined;
+	readonly: boolean;
+};
 
 export type Config = {
 	defaultSeat: string | undefined;
@@ -93,15 +98,21 @@ function parseSeat(key: string, value: unknown): Seat | string {
 	if (!isRecord(value)) {
 		return "not an object";
 	}
-	const { name, models } = value;
+	const { name, models, description, readonly = false } = value;
 	if (typeof name !== "string" || name.trim() === "") {
 		return "no name";
 	}
 	if (!Array.isArray(models) || models.length === 0) {
 		return "no models";
 	}
+	if (description !== undefined && typeof description !== "string") {
+		return "the description is not a string";
+	}
+	if (typeof readonly !== "boolean") {
+		return "readonly is not true or false";
+	}
 	const aliases = models.filter((alias): alias is string => typeof alias === "string");
-	return aliases.length === models.length ? { name, aliases } : "a model is not a string";
+	return aliases.length === models.length ? { name, aliases, description, readonly } : "a model is not a string";
 }
 
 // The model, or what is wrong with it.
@@ -117,6 +128,6 @@ function parseModel(_key: string, value: unknown): ModelRef | string {
 	return provider === "" || id === "" ? "the id must be provider/model" : { provider, id, level: level ?? "off" };
 }
 
-function isRecord(value: unknown): value is Record<string, unknown> {
+export function isRecord(value: unknown): value is Record<string, unknown> {
 	return typeof value === "object" && value !== null && !Array.isArray(value);
 }

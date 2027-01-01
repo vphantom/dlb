@@ -100,6 +100,33 @@ function toolsOf(body: string): readonly (string | undefined)[] {
 	return [...body.matchAll(/"type":"function","function":\{"name":"(\w+)"/g)].map((m) => m[1]).toSorted();
 }
 
+const WRITABLE = ["bash", "edit", "read", "write"];
+const READ_ONLY = ["find", "grep", "ls", "read"];
+
+// Replaces `seats.json`: each seat has the model `ok` and the fields given.
+function writeSeats({ dir }: Env, fields: Readonly<Record<string, object>>, defaultSeat?: string): void {
+	const seats = Object.fromEntries(
+		Object.entries(fields).map(([key, rest]) => [key, { name: `AI ${key}`, models: ["ok"], ...rest }]),
+	);
+	const file = { default: defaultSeat, seats, models: { ok: { id: "openrouter/ok" } } };
+	fs.writeFileSync(path.join(dir, "seats.json"), JSON.stringify(file));
+}
+
+// A writable seat `dev` and a read-only seat `judge`.
+async function setUpJudge(t: TestContext, defaultSeat?: string): Promise<Env> {
+	const env = await setUp(t, {});
+	writeSeats(env, { dev: {}, judge: { readonly: true, description: "Reviews the work" } }, defaultSeat);
+	return env;
+}
+
+function toolsOfRequests({ stub }: Env): readonly (readonly (string | undefined)[])[] {
+	return stub.requests.map(({ body }) => toolsOf(body));
+}
+
+function command(message: string): object {
+	return { type: "prompt", message };
+}
+
 // Writes an extension that shows the timeout of each `bash` call on stderr.  Gives its flags.
 function timeoutProbe({ dir }: Env): readonly string[] {
 	const file = path.join(dir, "probe.js");
@@ -402,6 +429,72 @@ for (const [flags, names] of [
 		assert.deepEqual(toolsOf(lastBody(env)), names);
 	});
 }
+
+test("a session that starts with a read-only seat is read-only, also when it is resumed", async (t) => {
+	const env = await setUpJudge(t);
+	await print(env, "--model", "seat/judge");
+	assert.match(lastBody(env), /read_only_mode/);
+	await print(env, "--continue");
+	assert.match(lastBody(env), /read_only_mode/);
+	assert.deepEqual(toolsOfRequests(env), [READ_ONLY, READ_ONLY]);
+});
+
+test("the default seat sets the mode, also after /new", async (t) => {
+	const env = await setUpJudge(t, "judge");
+	await rpc(env, [], [SAY, command("/readonly off"), SAY, { type: "new_session" }, SAY]);
+	assert.deepEqual(toolsOfRequests(env), [READ_ONLY, WRITABLE, READ_ONLY]);
+});
+
+test("the selection of a seat sets the mode, and an ordinary model keeps it", async (t) => {
+	const env = await setUpJudge(t);
+	const output = await rpc(env, SEAT, [
+		SAY,
+		command("/seat judge"),
+		command("/seat"),
+		SAY,
+		command("/seat dev"),
+		SAY,
+		{ type: "set_model", provider: "seat", modelId: "judge" },
+		SAY,
+		{ type: "set_model", provider: "openrouter", modelId: "ok" },
+		SAY,
+	]);
+	assert.deepEqual(toolsOfRequests(env), [WRITABLE, READ_ONLY, WRITABLE, READ_ONLY, READ_ONLY]);
+	assert.match(output, /> judge: AI judge \(read-only\): ok/);
+});
+
+test("/readonly changes the mode of a seat, and a resumed session keeps the change", async (t) => {
+	const env = await setUpJudge(t);
+	await rpc(env, ["--model", "seat/judge"], [command("/readonly off"), SAY]);
+	await print(env, "--continue");
+	assert.deepEqual(toolsOfRequests(env), [WRITABLE, WRITABLE]);
+});
+
+test("/readonly changes the mode of a seat of a project, and a resumed session keeps the change", async (t) => {
+	const env = await setUp(t, {});
+	const seats = { local: { name: "Local", models: ["ok"], readonly: true } };
+	fs.mkdirSync(path.join(env.dir, ".pi"));
+	fs.writeFileSync(path.join(env.dir, ".pi", "seats.json"), JSON.stringify({ seats }));
+	await rpc(env, ["--approve"], [command("/seat local"), SAY, command("/readonly off"), SAY]);
+	await rpc(env, ["--approve", "--continue"], [SAY]);
+	assert.deepEqual(modelsOf(env), ["ok", "ok", "ok"]);
+	assert.deepEqual(toolsOfRequests(env), [READ_ONLY, WRITABLE, WRITABLE]);
+});
+
+test("/readonly works without a seat, and /ro is its alias", async (t) => {
+	const env = await setUp(t, {});
+	await rpc(env, ["--model", "openrouter/ok"], [command("/readonly"), SAY, command("/ro"), SAY]);
+	assert.deepEqual(toolsOfRequests(env), [READ_ONLY, WRITABLE]);
+});
+
+test("a seat with a field that is not valid is ignored, with a warning", async (t) => {
+	const env = await setUp(t, {});
+	writeSeats(env, { dev: {}, judge: { readonly: "yes" }, clerk: { description: 1 } });
+	const run = await print(env, ...SEAT);
+	assert.match(run.stderr, /seats\.judge: readonly is not true or false/);
+	assert.match(run.stderr, /seats\.clerk: the description is not a string/);
+	assert.equal(run.stdout, "Done.\n");
+});
 
 test("the compaction is cancelled when no model can make the summary", async (t) => {
 	const env = await setUp(t, { dev: ["empty-second"] });

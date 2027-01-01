@@ -16,8 +16,7 @@ LLM-based software development assistance with correctness and maintainability a
 - Extensions:
   - [x] `contributing` — Add CONTRIBUTING, HACKING, DEVELOPMENT to AGENTS loading
   - [x] `distill` — Remove exploration from context once conclusions are known
-  - [x] `readonly` — Toggle bash/edit/powershell/write tools off and on per session
-  - [ ] `seats` — Model fallbacks, shell timeout, no bash/edit/write in parallel; planned: read-only mode, subagents
+  - [ ] `seats` — Model fallbacks, read-only mode, shell timeout, no bash/edit/write in parallel; planned: subagents
   - [x] `tweaks` — Add `:`/`;` aliases to `/`, don't send typos to LLMs, static `#` "Working" spinner when `$SSH_TTY` is detected
 - Prompt templates:
   - [ ] `director` — Run a plan with developer and judge subagents
@@ -28,7 +27,6 @@ LLM-based software development assistance with correctness and maintainability a
 
 ## Immediate TODO
 
-- [ ] Merge `readonly` into `seats`
 - [ ] Merge `contributing` into `tweaks`
 
 ## dlb (future replacement)

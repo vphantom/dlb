@@ -5,7 +5,7 @@ Pi with our extensions, as the tool for production work. Relevant files and loca
 - `DLB_SPECIFICATION.md`: Rust dlb, the settled design, mostly milestone 1
 - `DLB_BRAINSTORM.md`: Rust dlb, all the rest
 - `pi-extensions/distill/README.md`: design of pi-distill, the Pi tool and command that remove exploration from the context
-- `pi-extensions/seats/README.md`: design of seats, the extension that gives a session a role with fallback models. Its section "Planned" is the specification of the next work: read-only seats and subagents
+- `pi-extensions/seats/README.md`: design of seats, the extension that gives a session a role with fallback models, and a read-only mode. Its section "Planned" is the specification of the next work: subagents
 - `wip/pi-reader.md`: spec for a Pi read tool replacement, on hold
 - `wip/pi-editor.md`: spec for Pi edit and write tool replacements, on hold
 - `spi`: bwrap around Pi to try to make it safe, Git helper commands
@@ -17,7 +17,7 @@ Pi with our extensions, as the tool for production work. Relevant files and loca
   - `examples/extensions/README.md`: Index with one-liners detailing the examples
   - `examples/extensions/subagent/`, `examples/extensions/jev-router.ts`: a subagent tool, a router
 
-pi-distill and the fallback models of seats are complete. The other work is not implemented. The extensions must work with any model.
+pi-distill, and the fallback models and the read-only mode of seats, are complete. The other work is not implemented. The extensions must work with any model.
 
 Labels:
 
@@ -60,7 +60,7 @@ Settled.
 
 | | Work | Why here |
 |---|---|---|
-| 1 | Subagents: seats README, "Planned", steps 1 to 5 of its "Order of work". Then the prompt template of "Director workflow", and a first real run | Delegation of the next items, and of production work |
+| 1 | Subagents: seats README, "Planned", all steps of its "Order of work". Then the prompt template of "Director workflow", and a first real run | Delegation of the next items, and of production work |
 | 2 | The change detector and the protected paths, as one batch | Both compare files before and after a `bash` call. The first makes edits through `bash` visible, to the model and to pi-distill. The second closes a gap against dlb |
 | 3 | The measurement of edits through `bash`, then the decision on pi-editor | It needs sessions with real work |
 
@@ -70,7 +70,7 @@ Settled: TypeScript tests run with `node --test`, from `make check-pi`. A test i
 
 To do, by the maintainer, which blocks nothing here:
 
-- Install the extension `seats` and `seats.json` in `~/.pi/agent/`. Remove `bash-timeout.ts` and `sequential.ts` from `~/.pi/agent/extensions/` at the same time, because `seats` replaces the same tools. When a real filter occurs, keep the session file: its last response must have a `rawStopReason` of the table in the README.
+- Install the extension `seats` and `seats.json` in `~/.pi/agent/`. Remove `bash-timeout.ts`, `sequential.ts` and `readonly.ts` from `~/.pi/agent/extensions/` at the same time, because `seats` replaces the same tools and has the same commands. When a real filter occurs, keep the session file: its last response must have a `rawStopReason` of the table in the README.
 - Declare `promptCache` for the models of the seats (seats README, "The cache of the caller").
 - The checks of spi.md.
 

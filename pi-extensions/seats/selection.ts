@@ -24,7 +24,7 @@ import {
 } from "@earendil-works/pi-coding-agent";
 
 import { type Ban, findBans, isEmpty, isFiltered, modelName, successor, usable } from "./bans.ts";
-import { ALL_LEVELS, checkConfig, EMPTY, type Level, mergeConfigs, type Parsed, parseConfig } from "./config.ts";
+import { ALL_LEVELS, checkConfig, EMPTY, type Level, mergeConfigs, type Parsed, parseConfig, type Seat } from "./config.ts";
 import { readSettings } from "./settings.ts";
 
 const PROVIDER = "seat";
@@ -92,9 +92,17 @@ function hasModelFlag(): boolean {
 
 // Registers the seats of the user.  Gives the function to run at each `session_start`,
 // which adds the seats of the project and selects the seat of the session.
-export function registerSeats(pi: ExtensionAPI): (event: SessionStartEvent, ctx: ExtensionContext) => Promise<void> {
+//
+// `onSelect` runs when the session gets a seat: by a command, by the menu of the models,
+// or at the start of an empty session.  Not when a session is resumed with its seat.
+export function registerSeats(
+	pi: ExtensionAPI,
+	onSelect: (seat: Seat, ctx: ExtensionContext) => void,
+): (event: SessionStartEvent, ctx: ExtensionContext) => Promise<void> {
 	const global = readConfig(path.join(getAgentDir(), FILE));
 	let config = global.config;
+	// True while `startSeats` selects again the seat that the session already had.
+	let resuming = false;
 
 	// The models of the seat that Pi knows, in order of preference.
 	function candidates(key: string, ctx: ExtensionContext): readonly Candidate[] {
@@ -143,6 +151,13 @@ export function registerSeats(pi: ExtensionAPI): (event: SessionStartEvent, ctx:
 		return seat !== undefined && (await pi.setModel(seat));
 	}
 
+	function reportSeat(key: string | undefined, ctx: ExtensionContext): void {
+		const seat = key === undefined ? undefined : config.seats.get(key);
+		if (seat !== undefined) {
+			onSelect(seat, ctx);
+		}
+	}
+
 	function listSeats(ctx: ExtensionContext): string {
 		const bans = bansOf(ctx);
 		const describe = (alias: string) => {
@@ -150,8 +165,8 @@ export function registerSeats(pi: ExtensionAPI): (event: SessionStartEvent, ctx:
 			return alias + (ref ? describeBan(bans.get(modelName(ref.provider, ref.id))) : " (unknown)");
 		};
 		const lines = [...config.seats].map(
-			([key, { name, aliases }]) =>
-				`${key === seatOf(ctx.model) ? ">" : " "} ${key}: ${name}: ${aliases.map(describe).join(", ")}`,
+			([key, { name, aliases, readonly }]) =>
+				`${key === seatOf(ctx.model) ? ">" : " "} ${key}: ${name}${readonly ? " (read-only)" : ""}: ${aliases.map(describe).join(", ")}`,
 		);
 		return lines.length === 0 ? `No seats in ${path.join(getAgentDir(), FILE)}` : lines.join("\n");
 	}
@@ -177,23 +192,36 @@ export function registerSeats(pi: ExtensionAPI): (event: SessionStartEvent, ctx:
 		const branch = ctx.sessionManager.getBranch();
 		const last = branch.findLast((entry) => entry.type === "model_change");
 		if (!branch.some((entry) => entry.type === "message")) {
-			const starts = event.reason === "new" || (event.reason === "startup" && !hasModelFlag());
-			if (starts && config.defaultSeat !== undefined && config.seats.has(config.defaultSeat)) {
+			const starts = event.reason === "new" || event.reason === "startup";
+			const free = event.reason === "new" || !hasModelFlag();
+			if (starts && free && config.defaultSeat !== undefined && config.seats.has(config.defaultSeat)) {
 				await select(config.defaultSeat, ctx);
+			}
+			if (starts) {
+				// Pi does not send `model_select` for `--model`, nor for a seat that /new keeps.
+				reportSeat(seatOf(ctx.model), ctx);
 			}
 		} else if (last?.type === "model_change" && last.provider === PROVIDER && seatOf(ctx.model) === undefined) {
 			// Pi could not restore a seat that was not registered yet, or no longer exists.
 			if (!config.seats.has(last.modelId)) {
 				tell(ctx, "warning", `The seat "${last.modelId}" no longer exists. Choose another one with /seat.`);
 			} else if (!hasModelFlag()) {
+				resuming = true;
 				await select(last.modelId, ctx);
+				resuming = false;
 			}
 		}
 		// Pi does not send `model_select` for the model that it restores.
 		showStatus(seatOf(ctx.model), ctx);
 	}
 
-	pi.on("model_select", (event, ctx) => showStatus(seatOf(event.model), ctx));
+	pi.on("model_select", (event, ctx) => {
+		const key = seatOf(event.model);
+		showStatus(key, ctx);
+		if (!resuming) {
+			reportSeat(key, ctx);
+		}
+	});
 
 	// A response can add a ban, and /tree can remove one.
 	pi.on("turn_end", (_event, ctx) => showStatus(seatOf(ctx.model), ctx));

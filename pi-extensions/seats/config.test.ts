@@ -14,7 +14,7 @@ test("the example of this directory is valid", () => {
 	const { config, warnings } = parseConfig(fs.readFileSync(file, "utf8"));
 	assert.deepEqual([...warnings, ...checkConfig(config)], []);
 	assert.equal(config.defaultSeat, "developer");
-	assert.deepEqual(config.seats.get("developer"), { name: "AI Developer", aliases: ["opus", "neon"] });
+	assert.deepEqual(config.seats.get("developer")?.aliases, ["opus", "neon"]);
 	assert.deepEqual(config.models.get("neon"), { provider: "openrouter", id: "google/gemini-4-neon", level: "off" });
 });
 
@@ -34,6 +34,15 @@ test("the id of a model holds the provider, the id at the provider and the level
 	});
 });
 
+test("a seat is writable and has no description, unless the file tells", () => {
+	const judge = { name: "Judge", models: ["m"], description: "Reviews the work", readonly: true };
+	const { config } = parse({ seats: { dev: { name: "Dev", models: ["m"] }, judge } });
+	assert.deepEqual(Object.fromEntries(config.seats), {
+		dev: { name: "Dev", aliases: ["m"], description: undefined, readonly: false },
+		judge: { name: "Judge", aliases: ["m"], description: "Reviews the work", readonly: true },
+	});
+});
+
 test("an entry that is not valid gives a warning, and the others stay", () => {
 	const { config, warnings } = parse({
 		default: 1,
@@ -44,6 +53,8 @@ test("an entry that is not valid gives a warning, and the others stay", () => {
 			"nameless": { models: ["m"] },
 			"empty": { name: "Empty", models: [] },
 			"number": { name: "Number", models: ["m", 1] },
+			"described": { name: "Described", models: ["m"], description: 1 },
+			"yes": { name: "Yes", models: ["m"], readonly: "yes" },
 		},
 		models: { m: { id: "p/m" }, none: {}, bare: { id: "m" }, slash: { id: "/m" }, end: { id: "p/" } },
 	});
@@ -56,10 +67,12 @@ test("an entry that is not valid gives a warning, and the others stay", () => {
 		"models.none",
 		"models.slash",
 		"seats.a b",
+		"seats.described",
 		"seats.empty",
 		"seats.nameless",
 		"seats.number",
 		"seats.text",
+		"seats.yes",
 	]);
 });
 
@@ -83,8 +96,11 @@ test("a project replaces whole entries, and the default", () => {
 	const project = parse({ default: "b", seats: { a: { name: "A2", models: ["n"] } } });
 	const { defaultSeat, seats } = mergeConfigs(base.config, project.config);
 	assert.equal(defaultSeat, "b");
-	assert.deepEqual(Object.fromEntries(seats), {
-		a: { name: "A2", aliases: ["n"] },
-		b: { name: "B", aliases: ["m"] },
-	});
+	assert.deepEqual(
+		[...seats].map(([key, { name, aliases }]) => [key, name, aliases]),
+		[
+			["a", "A2", ["n"]],
+			["b", "B", ["m"]],
+		],
+	);
 });

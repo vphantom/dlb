@@ -5,6 +5,7 @@ A Pi extension that gives a session a *seat*, such as "AI Developer": a role wit
 - `/seat` lists the seats, their models and the bans of the session. `/seat <key>` selects a seat. `/model` with an ordinary model leaves the seat.
 - `--model seat/<key>` starts Pi with a seat. A subagent gets its seat that way.
 - The status line shows the seat and the model that the next request goes to: `developer(opus)`.
+- `/readonly` turns read-only mode on or off, with or without a seat ("Read-only mode").
 - Each session, with or without a seat, also gets two safeguards ("Tools"). Without a seat, the extension changes nothing else.
 
 ## Configuration
@@ -17,6 +18,8 @@ type SeatsFile = {
 	seats?: Record<string, {
 		name: string;                // for display: "AI Developer"
 		models: string[];            // keys of `models`, in order of preference
+		description?: string;        // what the seat is for, in one line. Not used yet: "Planned", `delegate`
+		readonly?: boolean;          // default false. true: the seat starts in read-only mode
 	}>;
 	models?: Record<string, {
 		id: string;                  // provider/id, then an optional :level, as for --model
@@ -58,6 +61,18 @@ Pi waits before each retry: 2 seconds, then twice as long each time, up to 60 se
 
 By default Pi stops after 3 retries, thus 14 seconds and 4 errors: the run ends before a ban. The errors of the next run continue the row. For a run without the user, set at least 5 retries. `"retry": { "maxRetries": 20 }` survives an outage of about 15 minutes, and gives 5 attempts to each of 4 models.
 
+## Read-only mode
+
+For sessions where the model explores and discusses, and changes nothing. `/readonly` toggles the mode, `/readonly on` and `/readonly off` set it, and `/ro` is an alias.
+
+- The mode removes the tools `bash`, `powershell`, `edit` and `write`, and adds `grep`, `find` and `ls`. The other tools stay, also those of other extensions. A section of the system prompt tells the model.
+- The footer shows `READONLY`. Each change is a line in the transcript.
+- The selection of a seat sets the mode to the `readonly` of the seat: `/seat`, `/model`, the default seat, or `--model seat/<key>` for a session that starts empty. `/readonly` changes it after that. To select again the seat that the session already has changes nothing.
+- An ordinary model keeps the mode as it is.
+- The mode follows the branch: a session that is resumed, a fork and `/tree` have the mode that the branch recorded. `--model seat/<key>` on an existing session thus does not change the mode.
+
+The mode is for conversation, and not for security: `spi` is the sandbox.
+
 ## Tools
 
 - The tools that run commands or change files (`bash`, `powershell`, `edit`, `write`) run one at a time: when a response calls one of them, all its calls run in order, each to its end before the next one starts. A response that only reads stays parallel.
@@ -70,6 +85,9 @@ Limit: a command that continues in the background can still change files during 
 
 | Decision | Reason |
 |---|---|
+| `readonly` is a property of a seat, and `/readonly` changes the mode after the selection | A judge seat is read-only for the user and for a caller, from one line of configuration |
+| A seat without `readonly` turns the mode off when it is selected | The mode after a selection depends on the seat only, and not on what came before |
+| A resumed session has the mode of its entries, and not that of its seat | The user can have changed it with `/readonly` |
 | The safeguards of the tools are in this extension, and not in one of their own | Only one extension can replace a tool. The change detector and the protected paths (PI_WIP.md) must act around the same `bash` call, and the second gets its list from `delegate` |
 | Changes to files run one at a time | In a parallel batch, Pi prepares all calls before it runs the first one. The state of the files before and after a call would then include the work of the others |
 | The default timeout is a constant | The model can give another value for each call |
@@ -136,13 +154,14 @@ Tested with Pi 1.12.0 and the stub, or **Read** in its source. What Pi makes of 
 | `config.ts` | Reads the configuration |
 | `bans.ts` | Finds the bans in the responses of a branch |
 | `selection.ts` | The selection of a seat, its fallback models, the status line, `/seat` |
+| `readonly.ts` | Read-only mode, `/readonly`, `/ro` |
 | `tools.ts` | The tools that run one at a time, and the default timeout |
 | `settings.ts` | Reads the settings of Pi |
 | `index.ts` | Connects them to Pi, with the order of the steps at the start of a session |
 | `stub.ts` | The stand-in for OpenRouter |
 | `index.test.ts` | Runs the installed Pi against it |
 
-## Planned: read-only seats and subagents
+## Planned: subagents
 
 Nothing of this section is written. It is the specification of the next work, and it replaces `pi-director.md`. The workflow of a director is not part of it: PI_WIP.md, "Director workflow", has it, as a prompt template.
 
@@ -161,7 +180,6 @@ Labels:
 | P4 | Settled | A subagent does not get `delegate` and `resume`. The limit is the constant `MAX_DEPTH` | No need for one more level was seen. The constant permits it later |
 | P5 | Settled | Read-only mode adds a `git` tool for some subcommands | A judge needs the diff and the history, and must not run commands |
 | P6 | Settled | `delegate` and `resume` are active in each session that can delegate, when the configuration has a seat | An ordinary session can delegate. A command that activates them later changes the set of tools, which reads nothing from the cache |
-| P7 | Settled | `readonly` is a property of a seat, and `/readonly` changes the mode of the session after the selection | A judge seat is read-only for the user and for a caller, from one line of configuration |
 | P8 | Settled | Each seat has caps on turns and on cost, with defaults. A session applies the caps of its seat to itself, the session of the user also ("Caps") | A model can go into a loop, and in a run without the user nobody presses Esc. Pi has no cap |
 
 Rejected:
@@ -176,16 +194,14 @@ Rejected:
 
 ### Configuration
 
-New fields:
+Three fields to add to the `SeatsFile` of "Configuration" above, whose other fields stay:
 
 ```ts
 type SeatsFile = {
+	// ...
 	burst?: number;                  // default 0.5: the part of the caps that a session gets after its first stop
 	seats?: Record<string, {
-		name: string;
-		models: string[];
-		description?: string;        // one line for the model that delegates: what the seat is for
-		readonly?: boolean;          // default false. true: a session starts in read-only mode with this seat
+		// ...
 		max_turns?: number;          // default 100
 		max_cost?: number;           // dollars, default 10
 	}>;
@@ -196,9 +212,8 @@ A cap that is absent has its default. Nothing in the configuration removes a cap
 
 ### Read-only mode
 
-`pi-extensions/readonly.ts` moves into this extension, and its header has the behaviour: `/readonly`, `/ro`, the tools removed and added, the section of the system prompt, the entries in the session. The type of the entries stays `readonly-state`, so that existing sessions keep their mode. Changes:
+Changes to the mode:
 
-- Settled (P7): when a seat is selected (`/seat`, the default seat, `--model seat/<key>` for a session that starts empty), the mode is set to the `readonly` of the seat. `/readonly` changes it after that. A session that is resumed gets the mode from its entries, as today.
 - The mode adds the `git` tool to `grep`, `find` and `ls`.
 - Settled: read-only mode goes down to the subagents. A run of a subagent is read-only when its seat is read-only, or when the caller is in read-only mode at the call. `delegate` and `resume` refuse no seat. Reason: a read-only session can then ask any seat for an analysis or a plan, and nothing below a read-only session can change a file.
   - The rule applies to each run. When the mode of the caller changed since the last run, the subagent gets another set of tools on `resume`, and reads nothing from the cache.
@@ -370,7 +385,7 @@ Settled: the defaults are 100 turns, 10 dollars and a `burst` of 0.5, and the us
 
 ### To verify during development
 
-1. Read-only mode in a child with `-p`: the tools set at `session_start` apply to the first request. On each `resume`, the mode is that of the seat or of the caller, also when the entries of the session say the opposite.
+1. Read-only mode in a child: on each `resume`, the mode is that of the seat or of the caller, also when the entries of the session say the opposite.
 2. A child that starts with `--model seat/<key>` records the `model_change` entry. On `resume` with the same `--model`, the bans of its branch apply.
 3. A seat of `.pi/seats.json` as `--model seat/<key>` in a child: the seat is registered only at `session_start` ("Limits").
 4. A run stopped by Esc, then `resume`: the subagent continues, and the caller is told what happened.
@@ -400,10 +415,9 @@ Settled: the defaults are 100 turns, 10 dollars and a `burst` of 0.5, and the us
 
 ### Order of work
 
-1. Read-only mode moves here, with `readonly` and `description` in the configuration. `pi-extensions/readonly.ts` is removed.
-2. `delegate` and `resume`: the child, its events, the last message, Esc, the session files, the depth, the section of the system prompt.
-3. The result: the usage and `pi.appendUsage`, the work tree, the status line.
-4. The caps, and `/budget`.
-5. The `git` tool.
+1. `delegate` and `resume`: the child, its events, the last message, Esc, the session files, the depth, the section of the system prompt.
+2. The result: the usage and `pi.appendUsage`, the work tree, the status line.
+3. The caps, and `/budget`.
+4. The `git` tool.
 
 Tests are as for the fallback: `index.test.ts` runs the installed Pi in print mode against `stub.ts`. Haiku is sufficient for the mechanics with a real model.
