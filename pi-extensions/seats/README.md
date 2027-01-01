@@ -5,7 +5,7 @@ A Pi extension that gives a session a *seat*, such as "AI Developer": a role wit
 - `/seat` lists the seats, their models and the bans of the session. `/seat <key>` selects a seat. `/model` with an ordinary model leaves the seat.
 - `--model seat/<key>` starts Pi with a seat. A subagent gets its seat that way.
 - The status line shows the seat and the model that the next request goes to: `developer(opus)`.
-- Without a seat, the extension changes nothing.
+- Each session, with or without a seat, also gets two safeguards ("Tools"). Without a seat, the extension changes nothing else.
 
 ## Configuration
 
@@ -58,10 +58,24 @@ Pi waits before each retry: 2 seconds, then twice as long each time, up to 60 se
 
 By default Pi stops after 3 retries, thus 14 seconds and 4 errors: the run ends before a ban. The errors of the next run continue the row. For a run without the user, set at least 5 retries. `"retry": { "maxRetries": 20 }` survives an outage of about 15 minutes, and gives 5 attempts to each of 4 models.
 
+## Tools
+
+- The tools that run commands or change files (`bash`, `powershell`, `edit`, `write`) run one at a time: when a response calls one of them, all its calls run in order, each to its end before the next one starts. A response that only reads stays parallel.
+- `bash` and `powershell` have a default timeout of 300 seconds. The model sees it in the description of the parameter, and can give another value for each call.
+- The extension makes no tool active: `--tools`, `defaultTools` and the other options of Pi work as before.
+
+Limits:
+
+- A command that continues in the background can still change files during the next calls.
+- The shells do not get the settings `shellPath` and `shellCommandPrefix` of Pi.
+
 ## Decisions
 
 | Decision | Reason |
 |---|---|
+| The safeguards of the tools are in this extension, and not in one of their own | Only one extension can replace a tool. The change detector and the protected paths (PI_WIP.md) must act around the same `bash` call, and the second gets its list from `delegate` |
+| Changes to files run one at a time | In a parallel batch, Pi prepares all calls before it runs the first one. The state of the files before and after a call would then include the work of the others |
+| The default timeout is a constant | The model can give another value for each call |
 | A seat is a virtual model of Pi, and Pi stores the selection | Resume, forks, `/tree`, `--model` and the footer work without code of ours |
 | Bans are computed from the responses on the branch, and not stored | They survive a change of seat or of configuration. A return with `/tree` to a point before the filter lifts the ban, because the content that caused it is gone |
 | `stopReason` and `errorMessage` do not tell a filter | OpenRouter can report success with `native_finish_reason: refusal`. The message of a refusal is free text of the provider, which can look like a temporary error. The exception is a prompt that Google blocked: Pi gives no `rawStopReason`, and the message is Pi's own text |
@@ -123,7 +137,9 @@ Tested with Pi 1.12.0 and the stub, or **Read** in its source. What Pi makes of 
 | `seats.json` | A minimal example of the configuration |
 | `config.ts` | Reads the configuration |
 | `bans.ts` | Finds the bans in the responses of a branch |
-| `index.ts` | Connects them to Pi |
+| `selection.ts` | The selection of a seat, its fallback models, the status line, `/seat` |
+| `tools.ts` | The tools that run one at a time, and the default timeout |
+| `index.ts` | Connects them to Pi, with the order of the steps at the start of a session |
 | `stub.ts` | The stand-in for OpenRouter |
 | `index.test.ts` | Runs the installed Pi against it |
 
@@ -329,7 +345,7 @@ Settled: the defaults are 100 turns, 10 dollars and a `burst` of 0.5, and the us
   | Without `--append-system-prompt` | The appended text is lost |
   | With another `--tools` | Nothing is read from the cache |
 
-- Tested: the session file of a session with a seat has a `model_change` entry with the provider `seat` and the key of the seat as `modelId`, as `index.ts` already reads from its own session.
+- Tested: the session file of a session with a seat has a `model_change` entry with the provider `seat` and the key of the seat as `modelId`, as `selection.ts` already reads from its own session.
 - Tested: `--session-dir` accepts a subdirectory of the directory that `spi` gives Pi for its sessions, which is writable. Read: `--continue` and the session picker do not look into subdirectories (`findMostRecentSession` and `listSessionsFromDir` in `dist/core/session-manager.js`), so the sessions of subagents stay out of the user's way.
 - Tested: a child killed with SIGTERM while its `bash` tool was running leaves a session that continues normally, from the cache.
 - Tested: a child started from inside `spi` runs inside the sandbox and loads the user's extensions. Starting it takes under 2 seconds.

@@ -21,8 +21,8 @@ type Api = "openai-completions" | "anthropic-messages";
 type Response = {
 	thinking?: string;
 	text?: string;
-	// Calls the tool `bash` with this command.
-	command?: string;
+	// The arguments of each call of the tool `bash`.
+	bash?: readonly { command: string; timeout?: number }[];
 	// The reason of OpenRouter or of Anthropic, then that of the vendor behind it.
 	// Without a reason, the stream is cut after the content.
 	reason?: string;
@@ -60,11 +60,22 @@ export const BEHAVIORS = {
 	},
 	"filter-after-tool": {
 		api: "openai-completions",
-		responses: [{ command: "echo tool-output", reason: "tool_calls" }, { reason: "content_filter" }],
+		responses: [{ bash: [{ command: "echo tool-output" }], reason: "tool_calls" }, { reason: "content_filter" }],
+	},
+	// When the calls run together, the second one writes first.
+	"two-tools": {
+		api: "openai-completions",
+		responses: [
+			{
+				bash: [{ command: "sleep 0.5; echo first >> order" }, { command: "echo second >> order", timeout: 7 }],
+				reason: "tool_calls",
+			},
+			{ text: "Done.", reason: "stop" },
+		],
 	},
 	"filter-in-tool": {
 		api: "openai-completions",
-		responses: [{ command: "echo never-run", reason: "content_filter" }],
+		responses: [{ bash: [{ command: "echo never-run" }], reason: "content_filter" }],
 	},
 	"filter-second": {
 		api: "openai-completions",
@@ -181,16 +192,21 @@ function modelOf(body: string): string {
 	return "";
 }
 
-function completions(model: string, { thinking, text, command, reason, native }: Response): string {
+function completions(model: string, { thinking, text, bash, reason, native }: Response): string {
 	const chunk = (choice: object, rest: object = {}) =>
 		`data: ${JSON.stringify({ id: "stub", object: "chat.completion.chunk", model, choices: [{ index: 0, ...choice }], ...rest })}\n\n`;
 	const usage = { prompt_tokens: 10, completion_tokens: 1, total_tokens: 11 };
-	const call = { index: 0, id: "call_1", type: "function", function: { name: "bash", arguments: JSON.stringify({ command }) } };
+	const calls = bash?.map((args, index) => ({
+		index,
+		id: `call_${index + 1}`,
+		type: "function",
+		function: { name: "bash", arguments: JSON.stringify(args) },
+	}));
 	const delta = {
 		role: "assistant",
 		content: text ?? "",
 		...(thinking === undefined ? {} : { reasoning: thinking }),
-		...(command === undefined ? {} : { tool_calls: [call] }),
+		...(calls === undefined ? {} : { tool_calls: calls }),
 	};
 	const end = [
 		chunk({ delta: {}, finish_reason: reason, native_finish_reason: native ?? reason }, { usage }),

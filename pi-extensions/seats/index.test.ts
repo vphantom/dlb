@@ -95,6 +95,14 @@ function lastBody({ stub }: Env): string {
 	return stub.requests.at(-1)?.body ?? "";
 }
 
+// Writes an extension that shows the timeout of each `bash` call on stderr.  Gives its flags.
+function timeoutProbe({ dir }: Env): readonly string[] {
+	const file = path.join(dir, "probe.js");
+	const handler = `(event) => console.error("timeout=" + event.input.timeout)`;
+	fs.writeFileSync(file, `export default (pi) => { pi.on("tool_call", ${handler}); };\n`);
+	return ["-e", file];
+}
+
 const FALLBACKS: readonly (readonly StubModel[])[] = [
 	["filter-empty", "ok"],
 	["filter-partial", "claude-ok"],
@@ -341,6 +349,33 @@ test("a compaction retries a temporary error with the same model", async (t) => 
 	assert.match(output, /"command":"compact","success":true.*"summary":".*Done\./);
 	assert.deepEqual(modelsOf(env), ["cut-second", "cut-second", "cut-second"]);
 });
+
+test("the tool calls of a response run one at a time, in order", async (t) => {
+	const env = await setUp(t, { dev: ["two-tools"] });
+	const run = await print(env, ...SEAT);
+	assert.equal(fs.readFileSync(path.join(env.dir, "order"), "utf8"), "first\nsecond\n");
+	assert.equal(run.stdout, "Done.\n");
+});
+
+test("bash has a default timeout, which the model knows and can replace", async (t) => {
+	const env = await setUp(t, {});
+	const run = await print(env, ...timeoutProbe(env), "--model", "openrouter/two-tools");
+	assert.deepEqual(run.stderr.match(/timeout=\w+/g), ["timeout=300", "timeout=7"]);
+	assert.match(lastBody(env), /default 300/);
+	assert.doesNotMatch(lastBody(env), /no default timeout/);
+});
+
+for (const [flags, names] of [
+	[[], ["read", "bash", "edit", "write"]],
+	[["--tools", "read"], ["read"]],
+] as const) {
+	test(`the extension activates no tool: ${flags.join(" ") || "no flags"}`, async (t) => {
+		const env = await setUp(t, { dev: ["ok"] });
+		await print(env, ...SEAT, ...flags);
+		const declared = [...lastBody(env).matchAll(/"type":"function","function":\{"name":"(\w+)"/g)].map((m) => m[1]);
+		assert.deepEqual(declared.toSorted(), [...names].toSorted());
+	});
+}
 
 test("the compaction is cancelled when no model can make the summary", async (t) => {
 	const env = await setUp(t, { dev: ["empty-second"] });

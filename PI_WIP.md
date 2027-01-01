@@ -64,13 +64,16 @@ Settled.
 | 2 | The change detector and the protected paths, as one batch | Both compare files before and after a `bash` call. The first makes edits through `bash` visible, to the model and to pi-distill. The second closes a gap against dlb |
 | 3 | The measurement of edits through `bash`, then the decision on pi-editor | It needs sessions with real work |
 
-Next action: step 1 of seats README, "Planned", "Order of work". The user reviewed its decisions.
+Next actions:
+
+1. Proposed: a simpler default timeout in `pi-extensions/seats/tools.ts`, in a commit of its own. Each shell gets its own copy of the parameters of Pi, with our description of `timeout`, in place of a change to the schema object of Pi. Reason: today, when Pi changes the wording of that description, the whole extension does not load, and the session has no fallback models. The same commit gives the shells the settings `shellPath` and `shellCommandPrefix`.
+2. Step 1 of seats README, "Planned", "Order of work". The user reviewed its decisions.
 
 Settled: TypeScript tests run with `node --test`, from `make check-pi`. A test is a `*.test.ts` file beside the file that it tests.
 
 To do, by the maintainer, which blocks nothing here:
 
-- Install the extension `seats` and `seats.json` in `~/.pi/agent/`. When a real filter occurs, keep the session file: its last response must have a `rawStopReason` of the table in the README.
+- Install the extension `seats` and `seats.json` in `~/.pi/agent/`. Remove `bash-timeout.ts` and `sequential.ts` from `~/.pi/agent/extensions/` at the same time, because `seats` replaces the same tools. When a real filter occurs, keep the session file: its last response must have a `rawStopReason` of the table in the README.
 - Declare `promptCache` for the models of the seats (seats README, "The cache of the caller").
 - The checks of spi.md.
 
@@ -125,9 +128,11 @@ What a brief must say, because a seat has no prompt of its own:
 
 To be specified at step 2.
 
+Settled: both are in seats, whose `tools.ts` already defines the tools that change files. Reason: seats README, "Decisions".
+
 ### Change detector
 
-Proposed. A small extension.
+Proposed.
 
 - After each `bash` call, it compares the work tree with its state before the call, and adds one line to the result, such as `[Changed: src/a.rs (+3 -1), src/b.rs (new)]`.
 - The model then knows what its script changed. pi-distill gets a fact to keep when it removes the call.
@@ -150,7 +155,7 @@ Settled, the strategy:
 
 Limits: a command that continues in the background can change a file until the next check. This is not a sandbox: it stops a model that takes the short way, and not one that works against it.
 
-Open: whether the code is in seats or in the extension of the change detector, and what the two share.
+Open: what the code shares with the change detector.
 
 ## Measurement of edits through `bash`
 
