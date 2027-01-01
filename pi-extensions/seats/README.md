@@ -64,10 +64,7 @@ By default Pi stops after 3 retries, thus 14 seconds and 4 errors: the run ends 
 - `bash` and `powershell` have a default timeout of 300 seconds. The model sees it in the description of the parameter, and can give another value for each call.
 - The extension makes no tool active: `--tools`, `defaultTools` and the other options of Pi work as before.
 
-Limits:
-
-- A command that continues in the background can still change files during the next calls.
-- The shells do not get the settings `shellPath` and `shellCommandPrefix` of Pi.
+Limit: a command that continues in the background can still change files during the next calls.
 
 ## Decisions
 
@@ -76,6 +73,7 @@ Limits:
 | The safeguards of the tools are in this extension, and not in one of their own | Only one extension can replace a tool. The change detector and the protected paths (PI_WIP.md) must act around the same `bash` call, and the second gets its list from `delegate` |
 | Changes to files run one at a time | In a parallel batch, Pi prepares all calls before it runs the first one. The state of the files before and after a call would then include the work of the others |
 | The default timeout is a constant | The model can give another value for each call |
+| Our own description of `timeout`, and not a change to the text in Pi's schema object | That object is internal to Pi: another wording in a new version would stop the whole extension, and with it the fallback models |
 | A seat is a virtual model of Pi, and Pi stores the selection | Resume, forks, `/tree`, `--model` and the footer work without code of ours |
 | Bans are computed from the responses on the branch, and not stored | They survive a change of seat or of configuration. A return with `/tree` to a point before the filter lifts the ban, because the content that caused it is gone |
 | `stopReason` and `errorMessage` do not tell a filter | OpenRouter can report success with `native_finish_reason: refusal`. The message of a refusal is free text of the provider, which can look like a temporary error. The exception is a prompt that Google blocked: Pi gives no `rawStopReason`, and the message is Pi's own text |
@@ -139,6 +137,7 @@ Tested with Pi 1.12.0 and the stub, or **Read** in its source. What Pi makes of 
 | `bans.ts` | Finds the bans in the responses of a branch |
 | `selection.ts` | The selection of a seat, its fallback models, the status line, `/seat` |
 | `tools.ts` | The tools that run one at a time, and the default timeout |
+| `settings.ts` | Reads the settings of Pi |
 | `index.ts` | Connects them to Pi, with the order of the steps at the start of a session |
 | `stub.ts` | The stand-in for OpenRouter |
 | `index.test.ts` | Runs the installed Pi against it |

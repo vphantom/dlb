@@ -11,15 +11,14 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 
 import { registerSeats } from "./selection.ts";
-import { checkTools, registerTools } from "./tools.ts";
+import { prepareTools } from "./tools.ts";
 
 export default function (pi: ExtensionAPI) {
-	registerTools(pi);
+	const registerTools = prepareTools(pi);
 	const startSeats = registerSeats(pi);
 
 	pi.on("session_start", async (event, ctx) => {
+		registerTools(ctx);
 		await startSeats(event, ctx);
-		// Last, because it can throw: the session then still has its seat.
-		checkTools(pi);
 	});
 }

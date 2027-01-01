@@ -64,10 +64,7 @@ Settled.
 | 2 | The change detector and the protected paths, as one batch | Both compare files before and after a `bash` call. The first makes edits through `bash` visible, to the model and to pi-distill. The second closes a gap against dlb |
 | 3 | The measurement of edits through `bash`, then the decision on pi-editor | It needs sessions with real work |
 
-Next actions:
-
-1. Proposed: a simpler default timeout in `pi-extensions/seats/tools.ts`, in a commit of its own. Each shell gets its own copy of the parameters of Pi, with our description of `timeout`, in place of a change to the schema object of Pi. Reason: today, when Pi changes the wording of that description, the whole extension does not load, and the session has no fallback models. The same commit gives the shells the settings `shellPath` and `shellCommandPrefix`.
-2. Step 1 of seats README, "Planned", "Order of work". The user reviewed its decisions.
+Next action: step 1 of seats README, "Planned", "Order of work". The user reviewed its decisions.
 
 Settled: TypeScript tests run with `node --test`, from `make check-pi`. A test is a `*.test.ts` file beside the file that it tests.
 
@@ -129,6 +126,12 @@ What a brief must say, because a seat has no prompt of its own:
 To be specified at step 2.
 
 Settled: both are in seats, whose `tools.ts` already defines the tools that change files. Reason: seats README, "Decisions".
+
+Settled: at `session_start`, after the registration, seats shows a warning when `bash`, `powershell`, `edit` or `write` is not its own (Read: `sourceInfo` in `pi.getAllTools()`).
+
+- Reason: when another extension that loads first registers the same tool, its tool replaces ours, and a safeguard in our tool stops without a message. Pi reports such a conflict only between tools registered when the extensions load, and seats registers its tools at `session_start`.
+- Until then, the risk is accepted: no other extension in this repository replaces these tools.
+- Limit: the check misses an extension that loads first but registers its tool later in the session.
 
 ### Change detector
 

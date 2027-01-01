@@ -95,6 +95,11 @@ function lastBody({ stub }: Env): string {
 	return stub.requests.at(-1)?.body ?? "";
 }
 
+// The tools that a request declares, sorted.
+function toolsOf(body: string): readonly (string | undefined)[] {
+	return [...body.matchAll(/"type":"function","function":\{"name":"(\w+)"/g)].map((m) => m[1]).toSorted();
+}
+
 // Writes an extension that shows the timeout of each `bash` call on stderr.  Gives its flags.
 function timeoutProbe({ dir }: Env): readonly string[] {
 	const file = path.join(dir, "probe.js");
@@ -365,15 +370,36 @@ test("bash has a default timeout, which the model knows and can replace", async 
 	assert.doesNotMatch(lastBody(env), /no default timeout/);
 });
 
+test("bash keeps the shell and the command prefix of Pi's settings", async (t) => {
+	const env = await setUp(t, { dev: ["two-tools"] });
+	const shellPath = path.join(env.dir, "shell");
+	fs.writeFileSync(shellPath, '#!/bin/sh\necho from-shell\nexec bash "$@"\n', { mode: 0o755 });
+	fs.writeFileSync(
+		path.join(env.dir, "settings.json"),
+		JSON.stringify({ shellPath, shellCommandPrefix: "echo from-prefix" }),
+	);
+	await print(env, ...SEAT);
+	assert.match(lastBody(env), /from-shell\\nfrom-prefix/);
+});
+
+test("a tool that was disabled during the session stays so when it is resumed", async (t) => {
+	const env = await setUp(t, { dev: ["ok"] });
+	const file = path.join(env.dir, "disable.js");
+	const handler = `() => pi.setActiveTools(["read"])`;
+	fs.writeFileSync(file, `export default (pi) => { pi.on("session_start", ${handler}); };\n`);
+	await print(env, ...SEAT, "-e", file);
+	await print(env, "--continue");
+	assert.deepEqual(env.stub.requests.map(({ body }) => toolsOf(body)), [["read"], ["read"]]);
+});
+
 for (const [flags, names] of [
-	[[], ["read", "bash", "edit", "write"]],
+	[[], ["bash", "edit", "read", "write"]],
 	[["--tools", "read"], ["read"]],
 ] as const) {
 	test(`the extension activates no tool: ${flags.join(" ") || "no flags"}`, async (t) => {
 		const env = await setUp(t, { dev: ["ok"] });
 		await print(env, ...SEAT, ...flags);
-		const declared = [...lastBody(env).matchAll(/"type":"function","function":\{"name":"(\w+)"/g)].map((m) => m[1]);
-		assert.deepEqual(declared.toSorted(), [...names].toSorted());
+		assert.deepEqual(toolsOf(lastBody(env)), names);
 	});
 }
 

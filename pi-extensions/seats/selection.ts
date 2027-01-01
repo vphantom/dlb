@@ -21,11 +21,11 @@ import {
 	getAgentDir,
 	type SessionBeforeCompactEvent,
 	type SessionStartEvent,
-	SettingsManager,
 } from "@earendil-works/pi-coding-agent";
 
 import { type Ban, findBans, isEmpty, isFiltered, modelName, successor, usable } from "./bans.ts";
 import { ALL_LEVELS, checkConfig, EMPTY, type Level, mergeConfigs, type Parsed, parseConfig } from "./config.ts";
+import { readSettings } from "./settings.ts";
 
 const PROVIDER = "seat";
 const FILE = "seats.json";
@@ -255,8 +255,7 @@ export function registerSeats(pi: ExtensionAPI): (event: SessionStartEvent, ctx:
 		};
 		const { preparation, customInstructions: custom } = event;
 		const signal = AbortSignal.any([event.signal, filter.signal]);
-		const trusted = { projectTrusted: ctx.isProjectTrusted() };
-		const retry = SettingsManager.create(ctx.cwd, getAgentDir(), trusted).getRetrySettings();
+		const retry = readSettings(ctx).getRetrySettings();
 		const done = compact(preparation, model, undefined, undefined, custom, signal, level, stream, undefined, retry);
 		const summary = await done.then(
 			(value): Summary => ({ ok: true, value }),
